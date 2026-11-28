@@ -30,6 +30,7 @@ public final class FleetServerTest {
         testWorkerStopHoldReassignAndJobCancel();
         testDynamicScalingPoolJob();
         testDynamicScalingExplicitJob();
+        testRetryFailedChunksAndReasons();
         passed += FleetReliabilityTest.runAll();
         System.out.println("FleetServerTest: ALL " + passed + " tests passed.");
     }
@@ -626,5 +627,41 @@ public final class FleetServerTest {
         if (!cond) {
             throw new AssertionError("Assertion failed: " + msg);
         }
+    }
+
+    /** A job that ended DONE with failed chunks says why, and "retry" puts those chunks back with fresh retries. */
+    private static void testRetryFailedChunksAndReasons() {
+        AtomicLong clock = new AtomicLong(9_000_000L);
+        FleetConfig cfg = new FleetConfig();
+        cfg.maxChunkRetries = 3;
+        FleetManager fm = new FleetManager(cfg, clock::get);
+        fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 2;
+        p.maxDistance = 0;
+        List<ChunkSpec> chunks = List.of(
+                new ChunkSpec("schem/0,0", 0, 0, 0, 0),
+                new ChunkSpec("schem/16,0", 1, 0, 16, 0),
+                new ChunkSpec("schem/32,0", 2, 0, 32, 0));
+        FleetJob job = fm.submitJob("p1", "RetryTest", "{}", "minecraft:overworld", p, chunks, List.of(), "Admin");
+        for (int i = 0; i < 3; i++) {
+            WorkGrant g = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
+            assertTrue(!g.idle, "a chunk is handed out");
+            fm.reportChunk("u1", job.jobId, g.chunkKey,
+                    i == 0 ? ChunkState.DONE : ChunkState.FAILED, i == 0 ? "" : "Not enough stone_bricks");
+        }
+        assertTrue(fm.jobsView().get(job.jobId).status == JobStatus.DONE, "all chunks settled: job DONE");
+        JobSummary js = fm.snapshot().jobs.get(0);
+        assertTrue(js.failedChunks == 2, "two failed chunks counted");
+        assertTrue(js.failReasons.size() == 1 && js.failReasons.get(0).equals("2x Not enough stone_bricks"),
+                "fail reasons grouped: " + js.failReasons);
+
+        assertTrue(fm.retryFailedChunks(job.jobId) == 2, "both failed chunks retried");
+        assertTrue(fm.jobsView().get(job.jobId).status == JobStatus.ACTIVE, "job active again");
+        WorkGrant again = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
+        assertTrue(!again.idle && !"schem/0,0".equals(again.chunkKey), "a retried chunk is handed out, not the done one");
+        assertTrue(fm.snapshot().jobs.get(0).failReasons.isEmpty(), "no failed chunks left to explain");
+        assertTrue(fm.retryFailedChunks(job.jobId) == 0, "nothing more to retry");
+        passed++;
     }
 }

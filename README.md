@@ -13,7 +13,10 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 - **Dynamic scaling (0.2.2+):** add or remove workers and change a job's `maxBots` while it runs. New Worker-mode
   bots join on their own; a removed bot's chunk goes straight back to the queue; lowering `maxBots` lets the extra
   bots finish their current chunk first.
-- **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel <jobId>`,
+- **Failed chunks (0.2.3+):** the job summary carries why chunks failed (grouped, most common first), and
+  `retry_failed` / `/fleet retry <jobId>` puts them back in the queue with fresh tries (a DONE job becomes active
+  again). Manhattan 2.16.12+ shows both in the Fleet panel.
+- **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel|retry <jobId>`,
   `/fleet scale <jobId> <maxBots>`, `/fleet add <jobId> <bot>`, `/fleet remove <jobId> <bot>`,
   `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet reload`.
 

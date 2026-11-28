@@ -299,6 +299,10 @@ public final class FleetServerMod implements ModInitializer {
                         }
                     }
                     case "clear_finished" -> manager.clearFinishedJobs();
+                    case "retry_failed" -> {
+                        int n = manager.retryFailedChunks(jobId);
+                        LOG.info("[Fleet] {} put {} failed chunks of {} back in the queue.", name, n, jobId);
+                    }
                     case "reassign" -> {
                         if (body.has("assignment")) {
                             AssignmentPolicy p = GSON.fromJson(body.get("assignment"), AssignmentPolicy.class);
@@ -660,6 +664,15 @@ public final class FleetServerMod implements ModInitializer {
                             boolean ok = manager.resumeJob(id);
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] Resumed " + id : "[Fleet] Could not resume " + id), false);
                             return ok ? 1 : 0;
+                        })))
+                .then(Commands.literal("retry")
+                        .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {
+                            String id = StringArgumentType.getString(ctx, "jobId");
+                            int n = manager.retryFailedChunks(id);
+                            ctx.getSource().sendSuccess(() -> Component.literal(n > 0
+                                    ? "[Fleet] " + n + " failed chunks of " + id + " are back in the queue."
+                                    : "[Fleet] " + id + " has no failed chunks (or is cancelled)."), false);
+                            return n;
                         })))
                 .then(Commands.literal("cancel")
                         .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {

@@ -271,6 +271,8 @@ public final class FleetModels {
         public int failedChunks;
         public String statusReason = "";
         public List<String> activeWorkers = new ArrayList<>();
+        /** Why chunks failed, most common first: "3x <reason>" (empty when none did). */
+        public List<String> failReasons = new ArrayList<>();
     }
 
     public static final class PeerClaim {

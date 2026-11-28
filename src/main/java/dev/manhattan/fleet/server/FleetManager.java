@@ -456,6 +456,29 @@ public final class FleetManager {
         return true;
     }
 
+    /**
+     * Puts a job's FAILED chunks back in the queue with fresh retries (their last reason is kept until they are worked
+     * on again). A job that was DONE only because the rest had failed becomes ACTIVE again. Returns how many.
+     */
+    public int retryFailedChunks(String jobId) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null || job.status == JobStatus.CANCELLED) return 0;
+        if (job.projectJson == null) return 0;   // project file missing: nothing to hand to workers
+        int n = 0;
+        for (ChunkEntry ce : job.chunks.values()) {
+            if (ce.state != ChunkState.FAILED) continue;
+            resetChunk(ce, ChunkState.PENDING);
+            ce.tries = 0;
+            n++;
+        }
+        if (n > 0 && job.status == JobStatus.DONE) {
+            job.status = JobStatus.ACTIVE;
+            job.statusReason = "";
+        }
+        if (n > 0) dirty = true;
+        return n;
+    }
+
     public boolean cancelJob(String jobId) {
         return !cancelJobAndListWorkers(jobId).isEmpty()
                 || (jobs.get(jobId) != null && jobs.get(jobId).status == JobStatus.CANCELLED);
@@ -958,6 +981,18 @@ public final class FleetManager {
                 }
             }
             js.activeWorkers.addAll(workerNames);
+            // why chunks failed: the most common reasons first, so a job that ended "DONE" with chunks missing says why
+            Map<String, Integer> reasons = new LinkedHashMap<>();
+            for (ChunkEntry ce : job.chunks.values()) {
+                if (ce.state != ChunkState.FAILED) continue;
+                String r = ce.reason == null || ce.reason.isBlank() ? "no reason given" : ce.reason.strip();
+                if (r.length() > 140) r = r.substring(0, 137) + "...";
+                reasons.merge(r, 1, Integer::sum);
+            }
+            reasons.entrySet().stream()
+                    .sorted((a, b) -> b.getValue() - a.getValue())
+                    .limit(6)
+                    .forEach(e -> js.failReasons.add(e.getValue() + "x " + e.getKey()));
             snap.jobs.add(js);
         }
         return snap;
