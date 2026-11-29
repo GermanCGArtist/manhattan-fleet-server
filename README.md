@@ -16,6 +16,7 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 - **Failed chunks (0.2.3+):** the job summary carries why chunks failed (grouped, most common first), and
   `retry_failed` / `/fleet retry <jobId>` puts them back in the queue with fresh tries (a DONE job becomes active
   again). Manhattan 2.16.12+ shows both in the Fleet panel.
+- **Coordinated Flashback replay recording (protocol v3, 0.2.4+):** schedules active workers onto recording slots with automatic segment rotation, seamless handover on kick, death, job switch, or failure (using `recordingFailureCooldownSeconds`), and `/fleet record` server commands.
 - **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel|retry <jobId>`,
   `/fleet scale <jobId> <maxBots>`, `/fleet add <jobId> <bot>`, `/fleet remove <jobId> <bot>`,
   `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet reload`.
@@ -60,7 +61,10 @@ Manhattan's copy; `./gradlew fleetTest` compares both when the checkouts sit sid
   "rejoinGraceSeconds": 60,
   "spatialBufferChunks": 1,
   "chestLockTtlSeconds": 30,
-  "sleepTimeoutSeconds": 60
+  "sleepTimeoutSeconds": 60,
+  "maxChunkRetries": 3,
+  "deferCooldownSeconds": 10,
+  "recordingFailureCooldownSeconds": 60
 }
 ```
 
