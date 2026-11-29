@@ -20,6 +20,7 @@ public final class FleetServerTest {
         testRejoinGraceInheritanceAndExpiry();
         testGracePreemptionWhenLastChunk();
         testBedPoolAssignment();
+        testBedPoolBeatsStaleLocalBed();
         testPersistenceRoundTrip();
         testSleepCoordinatorNearestAndFailover();
         testChestCoordinatorLocksAndSync();
@@ -203,6 +204,39 @@ public final class FleetServerTest {
         WorkGrant g2 = fm.claimWork("u2", "minecraft:overworld", 0, 64, 0, null);
         assertTrue(g1.assignedBed != null && g2.assignedBed != null, "Both bots must receive beds");
         assertTrue(g1.assignedBed[0] != g2.assignedBed[0], "Each bot must get a distinct bed from bedPool");
+        passed++;
+    }
+
+    private static void testBedPoolBeatsStaleLocalBed() {
+        AtomicLong clock = new AtomicLong(5_500_000L);
+        FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
+        int[] oldBase = {2380, 69, 1263};
+        fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), oldBase, "minecraft:overworld", 0, 64, 0);
+        fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), oldBase, "minecraft:overworld", 0, 64, 0);
+
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 2;
+        p.maxDistance = 0;
+        fm.submitJob("p1", "Camp", "{}", "minecraft:overworld", p, List.of(
+                new ChunkSpec("c0", 0, 0, 0, 0),
+                new ChunkSpec("c1", 2, 0, 64, 0)
+        ), List.of(new int[]{716, 69, 1321}, new int[]{716, 69, 1317}), "Admin");
+
+        WorkGrant g1 = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
+        WorkGrant g2 = fm.claimWork("u2", "minecraft:overworld", 0, 64, 0, null);
+        assertTrue(g1.assignedBed != null && g1.assignedBed[0] == 716, "Pool bed must win over a stale saved bed");
+        assertTrue(g2.assignedBed != null && g2.assignedBed[0] == 716 && g1.assignedBed[2] != g2.assignedBed[2],
+                "Second bot gets the other pool bed");
+        BotRecord b1 = fm.botsView().stream().filter(b -> "u1".equals(b.uuid)).findFirst().orElse(null);
+        assertTrue(b1 != null && b1.effectiveBed()[0] == 716, "Sleep coordinator must use the pool bed");
+
+        // A job without a bed pool still falls back to the bot's own bed.
+        fm.registerBot("u3", "Bot3", ClientMode.WORKER, List.of(), oldBase, "minecraft:overworld", 0, 64, 0);
+        fm.submitJob("p2", "NoPool", "{}", "minecraft:overworld", p, List.of(
+                new ChunkSpec("d0", 100, 100, 1600, 1600)
+        ), List.of(), "Admin");
+        WorkGrant g3 = fm.claimWork("u3", "minecraft:overworld", 1600, 64, 1600, null);
+        assertTrue(!g3.idle && g3.assignedBed != null && g3.assignedBed[0] == 2380, "No pool: saved bed is used");
         passed++;
     }
 

@@ -215,9 +215,10 @@ public final class FleetModels {
         public String recordingSlotId;
         public int recordingElapsedSec;
 
+        /** The bed from the job's bed pool comes first; the bot's own saved bed is the fallback. */
         public int[] effectiveBed() {
-            if (localBed != null && localBed.length == 3) return localBed;
             if (assignedBed != null && assignedBed.length == 3) return assignedBed;
+            if (localBed != null && localBed.length == 3) return localBed;
             return null;
         }
     }

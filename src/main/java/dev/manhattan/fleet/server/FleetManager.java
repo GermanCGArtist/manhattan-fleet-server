@@ -1431,17 +1431,19 @@ public final class FleetManager {
         return grant;
     }
 
+    /**
+     * The job's bed pool wins over the bot's own saved bed: a bot's saved bed is often left over from an
+     * old base far away, and preferring it sent every bot across the map to sleep. The saved bed is only
+     * used when the job has no bed pool (or every pool bed is taken).
+     */
     private int[] assignBedIfNeeded(BotRecord bot, FleetJob job) {
-        if (bot.localBed != null && bot.localBed.length == 3) {
-            return bot.localBed.clone();
-        }
         int[] existing = job.botBeds.get(bot.uuid);
         if (existing != null && existing.length == 3) {
             bot.assignedBed = existing.clone();
             return existing.clone();
         }
         if (job.bedPool == null || job.bedPool.isEmpty()) {
-            return null;
+            return localBedFallback(bot);
         }
         for (int[] candidate : job.bedPool) {
             if (candidate == null || candidate.length != 3) continue;
@@ -1459,7 +1461,14 @@ public final class FleetManager {
                 return copy;
             }
         }
-        return null;
+        return localBedFallback(bot);
+    }
+
+    private static int[] localBedFallback(BotRecord bot) {
+        // No pool bed for this job: drop any pool bed left from an earlier job so the sleep coordinator
+        // does not send the bot back to it.
+        bot.assignedBed = null;
+        return (bot.localBed != null && bot.localBed.length == 3) ? bot.localBed.clone() : null;
     }
 
     private void checkJobCompletion(FleetJob job) {
