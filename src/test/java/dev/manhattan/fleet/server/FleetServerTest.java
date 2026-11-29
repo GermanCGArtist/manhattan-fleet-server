@@ -32,6 +32,7 @@ public final class FleetServerTest {
         testDynamicScalingExplicitJob();
         testRetryFailedChunksAndReasons();
         passed += FleetReliabilityTest.runAll();
+        passed += RecordingCoordinatorTest.runAll();
         System.out.println("FleetServerTest: ALL " + passed + " tests passed.");
     }
 

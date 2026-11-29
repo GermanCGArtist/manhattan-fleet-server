@@ -27,6 +27,7 @@ public final class FleetConfig {
     public int sleepTimeoutSeconds = 60;
     public int maxChunkRetries = 3;
     public int deferCooldownSeconds = 10;
+    public int recordingFailureCooldownSeconds = 60;
 
     public void ensureInitialized() {
         if (editors == null) editors = new ArrayList<>();
@@ -37,6 +38,7 @@ public final class FleetConfig {
         if (sleepTimeoutSeconds < 15) sleepTimeoutSeconds = 60;
         if (maxChunkRetries < 1) maxChunkRetries = 3;
         if (deferCooldownSeconds < 0) deferCooldownSeconds = 0;
+        if (recordingFailureCooldownSeconds < 5) recordingFailureCooldownSeconds = 60;
     }
 
     public boolean isEditorWhitelisted(UUID uuid, String name) {

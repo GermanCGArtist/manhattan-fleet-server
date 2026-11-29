@@ -121,6 +121,7 @@ public final class FleetServerMod implements ModInitializer {
             if (nextSleeper != null) {
                 sendSleepOrder(server, nextSleeper);
             }
+            sendRecordingOrders(server, manager.drainRecordingOrders());
             snapshotDirty = true;
         });
 
@@ -132,6 +133,7 @@ public final class FleetServerMod implements ModInitializer {
                     if (nextSleeper != null) {
                         sendSleepOrder(server, nextSleeper);
                     }
+                    sendRecordingOrders(server, manager.drainRecordingOrders());
                     snapshotDirty = true;
                 }
             }
@@ -149,6 +151,11 @@ public final class FleetServerMod implements ModInitializer {
         // Check lease expiry & coordinated 1-player sleep every second (20 ticks).
         if (tickCounter % 20 == 0) {
             manager.tick(now);
+            List<RecordingCoordinator.RecordingOrder> recOrders = manager.tickRecording(now);
+            if (!recOrders.isEmpty()) {
+                sendRecordingOrders(server, recOrders);
+                snapshotDirty = true;
+            }
 
             ServerLevel overworld = server.overworld();
             if (overworld != null) {
@@ -227,13 +234,19 @@ public final class FleetServerMod implements ModInitializer {
                 List<String> tags = body.has("tags") ? GSON.fromJson(body.get("tags"), STRING_LIST) : List.of();
                 int[] localBed = body.has("localBed") && !body.get("localBed").isJsonNull()
                         ? GSON.fromJson(body.get("localBed"), int[].class) : null;
+                boolean hasFlashback = getBool(body, "hasFlashback", false);
+                String flashbackVersion = getStr(body, "flashbackVersion", "");
+                String recordingJobId = getStr(body, "recordingJobId", null);
+                String recordingSlotId = getStr(body, "recordingSlotId", null);
+                int recordingElapsedSec = getInt(body, "recordingElapsedSec", 0);
                 String schema = getStr(body, "schema", "");
                 if (!FleetWire.SCHEMA.equals(schema)) {
                     LOG.warn("[Fleet] {} speaks protocol v{} with a different message set; update both mods.", name, version);
                 }
 
                 manager.registerBot(uuid, name, mode, tags, localBed, dim,
-                        player.getBlockX(), player.getBlockY(), player.getBlockZ());
+                        player.getBlockX(), player.getBlockY(), player.getBlockZ(),
+                        hasFlashback, flashbackVersion, recordingJobId, recordingSlotId, recordingElapsedSec);
 
                 JsonObject welcome = new JsonObject();
                 welcome.addProperty("protocolVersion", FleetWire.PROTOCOL_VERSION);
@@ -259,6 +272,9 @@ public final class FleetServerMod implements ModInitializer {
                 AssignmentPolicy assignment = body.has("assignment")
                         ? GSON.fromJson(body.get("assignment"), AssignmentPolicy.class)
                         : new AssignmentPolicy();
+                RecordingPolicy recording = body.has("recording") && body.get("recording").isJsonObject()
+                        ? GSON.fromJson(body.get("recording"), RecordingPolicy.class)
+                        : new RecordingPolicy();
                 List<ChunkSpec> chunks = body.has("chunks")
                         ? GSON.fromJson(body.get("chunks"), CHUNK_SPEC_LIST)
                         : List.of();
@@ -266,7 +282,8 @@ public final class FleetServerMod implements ModInitializer {
                         ? GSON.fromJson(body.get("bedPool"), INT_ARRAY_LIST)
                         : List.of();
 
-                FleetJob job = manager.submitJob(projectId, projectName, projectJson, jobDim, assignment, chunks, bedPool, name);
+                FleetJob job = manager.submitJob(projectId, projectName, projectJson, jobDim,
+                        assignment, chunks, bedPool, name, recording);
                 LOG.info("[Fleet] {} submitted {} '{}' ({} chunks).", name, job.jobId, job.projectName, job.chunks.size());
                 JsonObject ack = new JsonObject();
                 ack.addProperty("jobId", job.jobId);
@@ -283,6 +300,7 @@ public final class FleetServerMod implements ModInitializer {
                 }
                 String jobId = getStr(body, "jobId", "");
                 String action = getStr(body, "action", "");
+                boolean recordingHandled = false;
                 switch (action.toLowerCase()) {
                     case "pause" -> manager.pauseJob(jobId);
                     case "resume" -> manager.resumeJob(jobId);
@@ -325,7 +343,30 @@ public final class FleetServerMod implements ModInitializer {
                             }
                         }
                     }
+                    case "set_recording" -> {
+                        Boolean enabled = getOptionalBool(body, "enabled");
+                        Integer segmentSeconds = getOptionalInt(body, "segmentSeconds");
+                        Integer maxRecorders = getOptionalInt(body, "maxRecorders");
+                        List<String> preferredBots = body.has("preferredBots") && body.get("preferredBots").isJsonArray()
+                                ? GSON.fromJson(body.get("preferredBots"), STRING_LIST)
+                                : null;
+                        sendRecordingOrders(server,
+                                manager.setRecording(jobId, enabled, segmentSeconds, maxRecorders, preferredBots));
+                        recordingHandled = true;
+                    }
+                    case "rotate_recording" -> {
+                        sendRecordingOrders(server, manager.rotateRecording(jobId));
+                        recordingHandled = true;
+                    }
+                    case "handoff_recording" -> {
+                        String bot = getStr(body, "bot", null);
+                        sendRecordingOrders(server, manager.handoffRecording(jobId, bot));
+                        recordingHandled = true;
+                    }
                     default -> {}
+                }
+                if (!recordingHandled) {
+                    sendRecordingOrders(server, manager.tickRecording(now));
                 }
                 snapshotDirty = true;
             }
@@ -357,6 +398,7 @@ public final class FleetServerMod implements ModInitializer {
                     }
                     default -> {}
                 }
+                sendRecordingOrders(server, manager.tickRecording(now));
                 snapshotDirty = true;
             }
 
@@ -381,11 +423,17 @@ public final class FleetServerMod implements ModInitializer {
                 long epoch = body.has("leaseEpoch") ? body.get("leaseEpoch").getAsLong() : 0L;
                 int[] localBed = body.has("localBed") && !body.get("localBed").isJsonNull()
                         ? GSON.fromJson(body.get("localBed"), int[].class) : null;
+                Boolean hasFlashback = getOptionalBool(body, "hasFlashback");
+                String flashbackVersion = body.has("flashbackVersion") && !body.get("flashbackVersion").isJsonNull()
+                        ? body.get("flashbackVersion").getAsString() : null;
+                String recordingJobId = getStr(body, "recordingJobId", null);
+                String recordingSlotId = getStr(body, "recordingSlotId", null);
+                int recordingElapsedSec = getInt(body, "recordingElapsedSec", 0);
 
                 manager.updateHeartbeat(uuid, dim,
                         player.getBlockX(), player.getBlockY(), player.getBlockZ(),
                         health, food, freeSlots, inDanger, activeJobId, activeChunkKey, phase, alertSummary, localBed,
-                        epoch);
+                        epoch, hasFlashback, flashbackVersion, recordingJobId, recordingSlotId, recordingElapsedSec);
             }
 
             case FleetWire.CHUNK_REPORT -> {
@@ -409,6 +457,10 @@ public final class FleetServerMod implements ModInitializer {
                 ack.addProperty("duplicate", res.duplicate());
                 ack.addProperty("reason", res.reason());
                 send(player, FleetWire.REPORT_ACK, ack);
+
+                if (res.accepted() && !res.duplicate()) {
+                    sendRecordingOrders(server, manager.tickRecording(now));
+                }
 
                 // Hand-off: answer a finished chunk with the next lease at once, so the worker never idles.
                 if (wantNext && res.accepted() && !res.duplicate()) {
@@ -493,6 +545,20 @@ public final class FleetServerMod implements ModInitializer {
                 if (next != null) {
                     sendSleepOrder(server, next);
                 }
+                snapshotDirty = true;
+            }
+
+            case FleetWire.RECORDING_STATUS -> {
+                String jobId = getStr(body, "jobId", "");
+                String sessionId = getStr(body, "sessionId", "");
+                String slotId = getStr(body, "slotId", "main");
+                int segmentSeq = getInt(body, "segmentSeq", 0);
+                String state = getStr(body, "state", "");
+                int durationTicks = getInt(body, "durationTicks", -1);
+                String error = getStr(body, "error", "");
+                List<RecordingCoordinator.RecordingOrder> orders = manager.onRecordingStatus(
+                        uuid, jobId, sessionId, slotId, segmentSeq, state, durationTicks, error);
+                sendRecordingOrders(server, orders);
                 snapshotDirty = true;
             }
 
@@ -593,6 +659,26 @@ public final class FleetServerMod implements ModInitializer {
         }
     }
 
+    private void sendRecordingOrders(MinecraftServer server, List<RecordingCoordinator.RecordingOrder> orders) {
+        if (server == null || orders == null || orders.isEmpty()) return;
+        for (RecordingCoordinator.RecordingOrder order : orders) {
+            sendRecordingOrder(server, order);
+        }
+    }
+
+    private void sendRecordingOrder(MinecraftServer server, RecordingCoordinator.RecordingOrder order) {
+        if (order == null || order.botUuid() == null || order.botUuid().isBlank()) return;
+        ServerPlayer target;
+        try {
+            target = server.getPlayerList().getPlayer(UUID.fromString(order.botUuid()));
+        } catch (IllegalArgumentException e) {
+            return;
+        }
+        if (target != null && ServerPlayNetworking.canSend(target, FleetPayload.TYPE)) {
+            send(target, FleetWire.RECORDING_ORDER, GSON.toJsonTree(order));
+        }
+    }
+
     private void broadcastSnapshot(MinecraftServer server) {
         snapshotDirty = false;
         ticksSinceSnapshot = 0;
@@ -655,6 +741,11 @@ public final class FleetServerMod implements ModInitializer {
                         .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {
                             String id = StringArgumentType.getString(ctx, "jobId");
                             boolean ok = manager.pauseJob(id);
+                            if (ok) {
+                                sendRecordingOrders(ctx.getSource().getServer(),
+                                        manager.tickRecording(System.currentTimeMillis()));
+                                snapshotDirty = true;
+                            }
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] Paused " + id : "[Fleet] Could not pause " + id), false);
                             return ok ? 1 : 0;
                         })))
@@ -662,6 +753,11 @@ public final class FleetServerMod implements ModInitializer {
                         .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {
                             String id = StringArgumentType.getString(ctx, "jobId");
                             boolean ok = manager.resumeJob(id);
+                            if (ok) {
+                                sendRecordingOrders(ctx.getSource().getServer(),
+                                        manager.tickRecording(System.currentTimeMillis()));
+                                snapshotDirty = true;
+                            }
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] Resumed " + id : "[Fleet] Could not resume " + id), false);
                             return ok ? 1 : 0;
                         })))
@@ -678,6 +774,11 @@ public final class FleetServerMod implements ModInitializer {
                         .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {
                             String id = StringArgumentType.getString(ctx, "jobId");
                             boolean ok = manager.cancelJob(id);
+                            if (ok) {
+                                sendRecordingOrders(ctx.getSource().getServer(),
+                                        manager.tickRecording(System.currentTimeMillis()));
+                                snapshotDirty = true;
+                            }
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] Cancelled " + id : "[Fleet] Could not cancel " + id), false);
                             return ok ? 1 : 0;
                         })))
@@ -735,6 +836,8 @@ public final class FleetServerMod implements ModInitializer {
                                             sendWorkerStop(ctx.getSource().getServer(), rec.uuid, id, "Removed from " + id + " by an admin");
                                         }
                                     }
+                                    sendRecordingOrders(ctx.getSource().getServer(),
+                                            manager.tickRecording(System.currentTimeMillis()));
                                     snapshotDirty = true;
                                     ctx.getSource().sendSuccess(() -> Component.literal("[Fleet] Removed " + bot + " from " + id), false);
                                     return 1;
@@ -744,7 +847,11 @@ public final class FleetServerMod implements ModInitializer {
                             String bot = StringArgumentType.getString(ctx, "bot");
                             BotRecord rec = manager.findBot(bot);
                             boolean ok = rec != null && manager.stopWorker(rec.uuid, true);
-                            if (ok) sendWorkerStop(ctx.getSource().getServer(), rec.uuid, "", "Stopped & held by an admin");
+                            if (ok) {
+                                sendWorkerStop(ctx.getSource().getServer(), rec.uuid, "", "Stopped & held by an admin");
+                                sendRecordingOrders(ctx.getSource().getServer(),
+                                        manager.tickRecording(System.currentTimeMillis()));
+                            }
                             snapshotDirty = true;
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] Holding " + bot : "[Fleet] Unknown bot " + bot), false);
                             return ok ? 1 : 0;
@@ -754,10 +861,36 @@ public final class FleetServerMod implements ModInitializer {
                             String bot = StringArgumentType.getString(ctx, "bot");
                             BotRecord rec = manager.findBot(bot);
                             boolean ok = rec != null && manager.resumeWorker(rec.uuid);
+                            if (ok) {
+                                sendRecordingOrders(ctx.getSource().getServer(),
+                                        manager.tickRecording(System.currentTimeMillis()));
+                            }
                             snapshotDirty = true;
                             ctx.getSource().sendSuccess(() -> Component.literal(ok ? "[Fleet] " + bot + " is back in the pool" : "[Fleet] Unknown bot " + bot), false);
                             return ok ? 1 : 0;
                         })))
+                .then(Commands.literal("record")
+                        .then(Commands.argument("jobId", StringArgumentType.word())
+                                .then(Commands.literal("on")
+                                        .executes(ctx -> setRecordingCommand(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "jobId"), true, null))
+                                        .then(Commands.argument("segmentSeconds", IntegerArgumentType.integer(30, 3600))
+                                                .executes(ctx -> setRecordingCommand(ctx.getSource(),
+                                                        StringArgumentType.getString(ctx, "jobId"), true,
+                                                        IntegerArgumentType.getInteger(ctx, "segmentSeconds")))))
+                                .then(Commands.literal("off")
+                                        .executes(ctx -> setRecordingCommand(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "jobId"), false, null)))
+                                .then(Commands.literal("rotate")
+                                        .executes(ctx -> rotateRecordingCommand(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "jobId"))))
+                                .then(Commands.literal("handoff")
+                                        .executes(ctx -> handoffRecordingCommand(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "jobId"), null))
+                                        .then(Commands.argument("bot", StringArgumentType.word())
+                                                .executes(ctx -> handoffRecordingCommand(ctx.getSource(),
+                                                        StringArgumentType.getString(ctx, "jobId"),
+                                                        StringArgumentType.getString(ctx, "bot")))))))
                 .then(Commands.literal("reload").executes(ctx -> {
                     config = FleetConfig.loadOrCreate(configPath);
                     manager.updateConfig(config);
@@ -767,9 +900,83 @@ public final class FleetServerMod implements ModInitializer {
         );
     }
 
+    private int setRecordingCommand(net.minecraft.commands.CommandSourceStack src, String jobId,
+                                    boolean enabled, Integer segmentSeconds) {
+        FleetJob job = manager.jobsView().get(jobId);
+        if (job == null) {
+            src.sendSuccess(() -> Component.literal("[Fleet] Unknown job " + jobId), false);
+            return 0;
+        }
+        List<RecordingCoordinator.RecordingOrder> orders = manager.setRecording(jobId, enabled, segmentSeconds);
+        sendRecordingOrders(src.getServer(), orders);
+        snapshotDirty = true;
+        src.sendSuccess(() -> Component.literal(enabled
+                ? "[Fleet] Recording enabled for " + jobId + " (segment " + job.recording.segmentSeconds + "s)"
+                : "[Fleet] Recording disabled for " + jobId), false);
+        return 1;
+    }
+
+    private int rotateRecordingCommand(net.minecraft.commands.CommandSourceStack src, String jobId) {
+        FleetJob job = manager.jobsView().get(jobId);
+        if (job == null) {
+            src.sendSuccess(() -> Component.literal("[Fleet] Unknown job " + jobId), false);
+            return 0;
+        }
+        List<RecordingCoordinator.RecordingOrder> orders = manager.rotateRecording(jobId);
+        sendRecordingOrders(src.getServer(), orders);
+        snapshotDirty = true;
+        src.sendSuccess(() -> Component.literal(orders.isEmpty()
+                ? "[Fleet] No active recorders on " + jobId
+                : "[Fleet] Requested recording rotation on " + jobId + " (" + orders.size() + " recorder(s))"), false);
+        return orders.isEmpty() ? 0 : 1;
+    }
+
+    private int handoffRecordingCommand(net.minecraft.commands.CommandSourceStack src, String jobId, String bot) {
+        FleetJob job = manager.jobsView().get(jobId);
+        if (job == null) {
+            src.sendSuccess(() -> Component.literal("[Fleet] Unknown job " + jobId), false);
+            return 0;
+        }
+        List<RecordingCoordinator.RecordingOrder> orders = manager.handoffRecording(jobId, bot);
+        sendRecordingOrders(src.getServer(), orders);
+        snapshotDirty = true;
+        String nextName = null;
+        for (RecordingCoordinator.RecordingOrder o : orders) {
+            if ("START".equals(o.action())) {
+                nextName = o.botName() != null ? o.botName() : o.botUuid();
+                break;
+            }
+        }
+        String finalNext = nextName;
+        src.sendSuccess(() -> Component.literal(finalNext == null
+                ? "[Fleet] Could not hand off recording on " + jobId + (bot != null ? " to " + bot : " (no eligible replacement)")
+                : "[Fleet] Handed off recording on " + jobId + " to " + finalNext), false);
+        return finalNext == null ? 0 : 1;
+    }
+
     private static String getStr(JsonObject obj, String key, String def) {
         if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
         return obj.get(key).getAsString();
+    }
+
+    private static boolean getBool(JsonObject obj, String key, boolean def) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
+        return obj.get(key).getAsBoolean();
+    }
+
+    private static Boolean getOptionalBool(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return null;
+        return obj.get(key).getAsBoolean();
+    }
+
+    private static int getInt(JsonObject obj, String key, int def) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
+        return obj.get(key).getAsInt();
+    }
+
+    private static Integer getOptionalInt(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return null;
+        return obj.get(key).getAsInt();
     }
 
     private static <E extends Enum<E>> E parseEnum(Class<E> cls, String val, E def) {

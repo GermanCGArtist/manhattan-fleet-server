@@ -70,6 +70,30 @@ public final class FleetModels {
         }
     }
 
+    public static final class RecordingPolicy {
+        public boolean enabled = false;
+        public int segmentSeconds = 600;
+        public int maxRecorders = 1;
+        public List<String> preferredBots = new ArrayList<>();
+
+        public void ensureInitialized() {
+            if (segmentSeconds < 30) segmentSeconds = 30;
+            if (segmentSeconds > 3600) segmentSeconds = 3600;
+            if (maxRecorders < 1) maxRecorders = 1;
+            if (preferredBots == null) preferredBots = new ArrayList<>();
+        }
+    }
+
+    public static final class RecordingSlot {
+        public String slotId = "main";
+        public String botUuid;
+        public String botName;
+        public int segmentSeq;
+        public long assignedAtMs;
+        public int elapsedSec;
+        public String state = "ASSIGNED";
+    }
+
     public static final class ChunkSpec {
         public String chunkKey;
         public int cx;
@@ -140,6 +164,10 @@ public final class FleetModels {
         public Map<String, ChunkEntry> chunks = new LinkedHashMap<>();
         /** botUuid -> assigned bed [x, y, z] from bedPool. */
         public Map<String, int[]> botBeds = new LinkedHashMap<>();
+        public RecordingPolicy recording = new RecordingPolicy();
+        public String recordingSessionId = "";
+        public int nextSegmentSeq = 1;
+        public List<RecordingSlot> activeRecorders = new ArrayList<>();
 
         public void ensureInitialized() {
             if (dimension == null || dimension.isBlank()) dimension = "minecraft:overworld";
@@ -150,6 +178,11 @@ public final class FleetModels {
             if (chunks == null) chunks = new LinkedHashMap<>();
             if (botBeds == null) botBeds = new LinkedHashMap<>();
             if (statusReason == null) statusReason = "";
+            if (recording == null) recording = new RecordingPolicy();
+            recording.ensureInitialized();
+            if (recordingSessionId == null) recordingSessionId = "";
+            if (nextSegmentSeq < 1) nextSegmentSeq = 1;
+            if (activeRecorders == null) activeRecorders = new ArrayList<>();
         }
     }
 
@@ -176,6 +209,11 @@ public final class FleetModels {
         public int[] assignedBed;
         public long lastHeartbeatMs;
         public long disconnectedAtMs;
+        public boolean hasFlashback;
+        public String flashbackVersion = "";
+        public String recordingJobId;
+        public String recordingSlotId;
+        public int recordingElapsedSec;
 
         public int[] effectiveBed() {
             if (localBed != null && localBed.length == 3) return localBed;
@@ -273,6 +311,10 @@ public final class FleetModels {
         public List<String> activeWorkers = new ArrayList<>();
         /** Why chunks failed, most common first: "3x <reason>" (empty when none did). */
         public List<String> failReasons = new ArrayList<>();
+        public boolean recordingEnabled;
+        public int segmentSeconds = 600;
+        public String recordingSessionId = "";
+        public List<RecordingSlot> activeRecorders = new ArrayList<>();
     }
 
     public static final class PeerClaim {

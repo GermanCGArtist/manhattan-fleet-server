@@ -30,10 +30,12 @@ public final class FleetManager {
     private final LongSupplier clockMs;
     private final SleepCoordinator sleepCoordinator;
     private final ChestCoordinator chestCoordinator;
+    private final RecordingCoordinator recordingCoordinator;
 
     private final Map<String, FleetJob> jobs = new LinkedHashMap<>();
     private final Map<String, BotRecord> bots = new LinkedHashMap<>();
     private final Map<String, Map<String, TaskMeta>> taskMetaCache = new HashMap<>();
+    private final List<RecordingCoordinator.RecordingOrder> pendingRecordingOrders = new ArrayList<>();
     private int jobCounter = 1;
     private boolean dirty = false;
     private long lastTickMs = Long.MIN_VALUE;
@@ -61,6 +63,7 @@ public final class FleetManager {
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.sleepCoordinator = new SleepCoordinator(config.sleepTimeoutSeconds * 1000L);
         this.chestCoordinator = new ChestCoordinator();
+        this.recordingCoordinator = new RecordingCoordinator(config.recordingFailureCooldownSeconds * 1000L);
     }
 
     /** Applies a reloaded {@code config/manhattan-fleet.json} (leases, grace, buffer, retries...). */
@@ -68,6 +71,7 @@ public final class FleetManager {
         if (newConfig == null) return;
         newConfig.ensureInitialized();
         this.config = newConfig;
+        this.recordingCoordinator.setFailureCooldownMs(newConfig.recordingFailureCooldownSeconds * 1000L);
     }
 
     public FleetConfig config() {
@@ -80,6 +84,10 @@ public final class FleetManager {
 
     public ChestCoordinator chestCoordinator() {
         return chestCoordinator;
+    }
+
+    public RecordingCoordinator recordingCoordinator() {
+        return recordingCoordinator;
     }
 
     public boolean consumeDirty() {
@@ -109,6 +117,8 @@ public final class FleetManager {
 
     public void loadPersistedJobs(List<FleetJob> persisted) {
         jobs.clear();
+        pendingRecordingOrders.clear();
+        recordingCoordinator.clearCooldowns();
         int maxNum = 0;
         if (persisted != null) {
             long now = clockMs.getAsLong();
@@ -116,6 +126,7 @@ public final class FleetManager {
             for (FleetJob job : persisted) {
                 if (job == null || job.jobId == null || job.jobId.isBlank()) continue;
                 job.ensureInitialized();
+                job.activeRecorders.clear();
                 // On server restart, convert any stale CLAIMED leases into DISCONNECTED_GRACE so
                 // auto-reconnecting bots can still inherit their chunk during the grace window.
                 for (ChunkEntry ce : job.chunks.values()) {
@@ -286,6 +297,13 @@ public final class FleetManager {
 
     public BotRecord registerBot(String uuid, String name, ClientMode mode, List<String> tags, int[] localBed,
                                  String dimension, int x, int y, int z) {
+        return registerBot(uuid, name, mode, tags, localBed, dimension, x, y, z, false, "", null, null, 0);
+    }
+
+    public BotRecord registerBot(String uuid, String name, ClientMode mode, List<String> tags, int[] localBed,
+                                 String dimension, int x, int y, int z,
+                                 boolean hasFlashback, String flashbackVersion,
+                                 String recordingJobId, String recordingSlotId, int recordingElapsedSec) {
         long now = clockMs.getAsLong();
         BotRecord rec = bots.computeIfAbsent(uuid, k -> {
             BotRecord b = new BotRecord();
@@ -303,6 +321,11 @@ public final class FleetManager {
         rec.localBed = (localBed != null && localBed.length == 3) ? localBed.clone() : null;
         rec.lastHeartbeatMs = now;
         rec.disconnectedAtMs = 0L;
+        rec.hasFlashback = hasFlashback;
+        rec.flashbackVersion = flashbackVersion != null ? flashbackVersion : "";
+        rec.recordingJobId = (recordingJobId != null && !recordingJobId.isBlank()) ? recordingJobId : null;
+        rec.recordingSlotId = (recordingSlotId != null && !recordingSlotId.isBlank()) ? recordingSlotId : null;
+        rec.recordingElapsedSec = Math.max(0, recordingElapsedSec);
         if (rec.held) rec.phase = "HELD";
         dirty = true;
         return rec;
@@ -315,6 +338,9 @@ public final class FleetManager {
             bot.online = false;
             bot.disconnectedAtMs = now;
             bot.phase = "OFFLINE";
+            bot.recordingJobId = null;
+            bot.recordingSlotId = null;
+            bot.recordingElapsedSec = 0;
         }
 
         // Put any active CLAIMED chunk into DISCONNECTED_GRACE so a rejoining bot inherits it.
@@ -334,6 +360,12 @@ public final class FleetManager {
 
         chestCoordinator.releaseAllForBot(uuid);
         chestCoordinator.dropReservationsOf(uuid);
+        List<RecordingCoordinator.RecordingOrder> recOrders =
+                recordingCoordinator.onBotUnavailable(uuid, now, jobs.values(), bots.values());
+        if (!recOrders.isEmpty()) {
+            pendingRecordingOrders.addAll(recOrders);
+            dirty = true;
+        }
         return sleepCoordinator.onBotUnavailable(uuid, now, bots.values());
     }
 
@@ -345,6 +377,9 @@ public final class FleetManager {
             bot.activeChunkKey = null;
             bot.phase = "DEAD";
             bot.alertSummary = "Died; leases released";
+            bot.recordingJobId = null;
+            bot.recordingSlotId = null;
+            bot.recordingElapsedSec = 0;
         }
         for (OwnedRef r : ownedBy(uuid)) {
             clearChunkOwner(r.job(), r.ce(), ChunkState.PENDING);
@@ -352,6 +387,12 @@ public final class FleetManager {
         }
         chestCoordinator.releaseAllForBot(uuid);
         chestCoordinator.dropReservationsOf(uuid);
+        List<RecordingCoordinator.RecordingOrder> recOrders =
+                recordingCoordinator.onBotUnavailable(uuid, now, jobs.values(), bots.values());
+        if (!recOrders.isEmpty()) {
+            pendingRecordingOrders.addAll(recOrders);
+            dirty = true;
+        }
         return sleepCoordinator.onBotUnavailable(uuid, now, bots.values());
     }
 
@@ -368,6 +409,17 @@ public final class FleetManager {
                                 double health, int food, int freeSlots, boolean inDanger,
                                 String activeJobId, String activeChunkKey, String phase,
                                 String alertSummary, int[] localBed, long leaseEpoch) {
+        updateHeartbeat(uuid, dimension, x, y, z, health, food, freeSlots, inDanger, activeJobId, activeChunkKey,
+                phase, alertSummary, localBed, leaseEpoch, null, null, null, null, 0);
+    }
+
+    /** Heartbeat including optional Flashback recording state. */
+    public void updateHeartbeat(String uuid, String dimension, int x, int y, int z,
+                                double health, int food, int freeSlots, boolean inDanger,
+                                String activeJobId, String activeChunkKey, String phase,
+                                String alertSummary, int[] localBed, long leaseEpoch,
+                                Boolean hasFlashback, String flashbackVersion,
+                                String recordingJobId, String recordingSlotId, int recordingElapsedSec) {
         long now = clockMs.getAsLong();
         BotRecord bot = bots.get(uuid);
         if (bot == null) return;
@@ -383,7 +435,24 @@ public final class FleetManager {
         if (phase != null && !bot.held) bot.phase = phase;
         if (alertSummary != null) bot.alertSummary = alertSummary;
         if (localBed != null && localBed.length == 3) bot.localBed = localBed.clone();
+        if (hasFlashback != null) bot.hasFlashback = hasFlashback;
+        if (flashbackVersion != null) bot.flashbackVersion = flashbackVersion;
+        bot.recordingJobId = (recordingJobId != null && !recordingJobId.isBlank()) ? recordingJobId : null;
+        bot.recordingSlotId = (recordingSlotId != null && !recordingSlotId.isBlank()) ? recordingSlotId : null;
+        bot.recordingElapsedSec = Math.max(0, recordingElapsedSec);
         bot.lastHeartbeatMs = now;
+
+        if (bot.recordingJobId != null) {
+            FleetJob recJob = jobs.get(bot.recordingJobId);
+            if (recJob != null && recJob.activeRecorders != null) {
+                for (RecordingSlot slot : recJob.activeRecorders) {
+                    if (slot != null && uuid.equals(slot.botUuid)
+                            && (bot.recordingSlotId == null || bot.recordingSlotId.equals(slot.slotId))) {
+                        slot.elapsedSec = bot.recordingElapsedSec;
+                    }
+                }
+            }
+        }
 
         // Renew the active lease when it is the one this bot holds.
         if (activeJobId != null && activeChunkKey != null) {
@@ -403,6 +472,12 @@ public final class FleetManager {
     public FleetJob submitJob(String projectId, String projectName, String projectJson, String dimension,
                               AssignmentPolicy assignment, List<ChunkSpec> chunks, List<int[]> bedPool,
                               String createdBy) {
+        return submitJob(projectId, projectName, projectJson, dimension, assignment, chunks, bedPool, createdBy, null);
+    }
+
+    public FleetJob submitJob(String projectId, String projectName, String projectJson, String dimension,
+                              AssignmentPolicy assignment, List<ChunkSpec> chunks, List<int[]> bedPool,
+                              String createdBy, RecordingPolicy recording) {
         long now = clockMs.getAsLong();
         FleetJob job = new FleetJob();
         job.jobId = String.format(Locale.ROOT, "job_%03d", jobCounter++);
@@ -414,6 +489,8 @@ public final class FleetManager {
         job.status = JobStatus.ACTIVE;
         job.assignment = assignment != null ? assignment : new AssignmentPolicy();
         job.assignment.ensureInitialized();
+        job.recording = recording != null ? recording : new RecordingPolicy();
+        job.recording.ensureInitialized();
         job.createdBy = createdBy != null ? createdBy : "";
         job.createdAtMs = now;
         if (bedPool != null) {
@@ -526,6 +603,10 @@ public final class FleetManager {
         while (it.hasNext()) {
             FleetJob job = it.next().getValue();
             if (job.status == JobStatus.DONE || job.status == JobStatus.CANCELLED) {
+                if (job.activeRecorders != null && !job.activeRecorders.isEmpty()) {
+                    pendingRecordingOrders.addAll(
+                            recordingCoordinator.tick(clockMs.getAsLong(), List.of(job), bots.values()));
+                }
                 for (ChunkEntry ce : job.chunks.values()) {
                     if (ce.ownerUuid != null) clearChunkOwner(job, ce, ce.state);
                 }
@@ -939,6 +1020,88 @@ public final class FleetManager {
         for (FleetJob job : jobs.values()) checkJobCompletion(job);
     }
 
+    // ------------------------------------------------------------------ Recording Coordination
+
+    public List<RecordingCoordinator.RecordingOrder> drainRecordingOrders() {
+        if (pendingRecordingOrders.isEmpty()) return List.of();
+        List<RecordingCoordinator.RecordingOrder> out = new ArrayList<>(pendingRecordingOrders);
+        pendingRecordingOrders.clear();
+        return out;
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> tickRecording(long nowMs) {
+        List<RecordingCoordinator.RecordingOrder> out = new ArrayList<>(drainRecordingOrders());
+        List<RecordingCoordinator.RecordingOrder> ticked =
+                recordingCoordinator.tick(nowMs, jobs.values(), bots.values());
+        if (!ticked.isEmpty()) {
+            out.addAll(ticked);
+            dirty = true;
+        }
+        return out;
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> onRecordingStatus(
+            String botUuid,
+            String jobId,
+            String sessionId,
+            String slotId,
+            int segmentSeq,
+            String state,
+            int durationTicks,
+            String error
+    ) {
+        long now = clockMs.getAsLong();
+        List<RecordingCoordinator.RecordingOrder> out = recordingCoordinator.onRecordingStatus(
+                botUuid, jobId, sessionId, slotId, segmentSeq, state, durationTicks, error,
+                now, jobs.values(), bots.values());
+        dirty = true;
+        return out;
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> setRecording(
+            String jobId,
+            Boolean enabled,
+            Integer segmentSeconds
+    ) {
+        return setRecording(jobId, enabled, segmentSeconds, null, null);
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> setRecording(
+            String jobId,
+            Boolean enabled,
+            Integer segmentSeconds,
+            Integer maxRecorders,
+            List<String> preferredBots
+    ) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null) return List.of();
+        job.ensureInitialized();
+        if (enabled != null) job.recording.enabled = enabled;
+        if (segmentSeconds != null) job.recording.segmentSeconds = segmentSeconds;
+        if (maxRecorders != null) job.recording.maxRecorders = maxRecorders;
+        if (preferredBots != null) job.recording.preferredBots = new ArrayList<>(preferredBots);
+        job.recording.ensureInitialized();
+        dirty = true;
+        return tickRecording(clockMs.getAsLong());
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> rotateRecording(String jobId) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null) return List.of();
+        List<RecordingCoordinator.RecordingOrder> orders = recordingCoordinator.requestRotate(job);
+        if (!orders.isEmpty()) dirty = true;
+        return orders;
+    }
+
+    public List<RecordingCoordinator.RecordingOrder> handoffRecording(String jobId, String preferredBotNameOrNull) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null) return List.of();
+        List<RecordingCoordinator.RecordingOrder> orders = recordingCoordinator.requestHandoff(
+                job, preferredBotNameOrNull, clockMs.getAsLong(), bots.values());
+        if (!orders.isEmpty()) dirty = true;
+        return orders;
+    }
+
     public FleetSnapshot snapshot() {
         FleetSnapshot snap = new FleetSnapshot();
         snap.serverTimeMs = clockMs.getAsLong();
@@ -956,6 +1119,23 @@ public final class FleetManager {
             js.statusReason = job.statusReason;
             js.assignment = job.assignment;
             js.totalChunks = job.chunks.size();
+            js.recordingEnabled = job.recording != null && job.recording.enabled;
+            js.segmentSeconds = job.recording != null ? job.recording.segmentSeconds : 600;
+            js.recordingSessionId = job.recordingSessionId != null ? job.recordingSessionId : "";
+            if (job.activeRecorders != null) {
+                for (RecordingSlot slot : job.activeRecorders) {
+                    if (slot == null) continue;
+                    RecordingSlot copy = new RecordingSlot();
+                    copy.slotId = slot.slotId;
+                    copy.botUuid = slot.botUuid;
+                    copy.botName = slot.botName;
+                    copy.segmentSeq = slot.segmentSeq;
+                    copy.assignedAtMs = slot.assignedAtMs;
+                    copy.elapsedSec = slot.elapsedSec;
+                    copy.state = slot.state;
+                    js.activeRecorders.add(copy);
+                }
+            }
 
             Set<String> workerNames = new LinkedHashSet<>();
             for (ChunkEntry ce : job.chunks.values()) {
