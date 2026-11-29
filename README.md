@@ -8,7 +8,7 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 - **Editor / Worker / Both modes:** Submit Projects from an Editor client and log off—workers continue autonomously and survive server restarts.
 - **Flexible bot targeting:** Assign jobs to explicit bots, tag/pool groups, or auto-assign with `maxBots` and `maxDistance` guardrails across multiple concurrent jobs.
 - **Lease-based chunk distribution:** 1-chunk spatial separation between active workers, 60 s rejoin grace window on disconnect (with automatic preemption when idle peers have no other work), and instant release on death.
-- **Coordinated 1-player sleeping:** Picks the single worker nearest its bed (personal or site `bedPool`) while all other bots keep working, with automatic failover if the chosen sleeper fails or disconnects.
+- **Coordinated 1-player sleeping:** Picks the single worker nearest its bed while all other bots keep working, with automatic failover if the chosen sleeper fails or disconnects.
 - **Shared chest sync & locks:** Propagates client-reported empty/full chest state and enforces short 1-bot-per-chest locks.
 - **Dynamic scaling (0.2.2+):** add or remove workers and change a job's `maxBots` while it runs. New Worker-mode
   bots join on their own; a removed bot's chunk goes straight back to the queue; lowering `maxBots` lets the extra
@@ -17,6 +17,9 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
   `retry_failed` / `/fleet retry <jobId>` puts them back in the queue with fresh tries (a DONE job becomes active
   again). Manhattan 2.16.12+ shows both in the Fleet panel.
 - **Coordinated Flashback replay recording (protocol v3, 0.2.4+):** schedules active workers onto recording slots with automatic segment rotation, seamless handover on kick, death, job switch, or failure (using `recordingFailureCooldownSeconds`), and `/fleet record` server commands.
+- **Camp beds first (0.2.5+):** a job's `bedPool` bed is assigned before the bot's own saved bed, so a bed left
+  over from an old base no longer sends bots across the map to sleep. The saved bed is used only when the job has
+  no free pool bed.
 - **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel|retry <jobId>`,
   `/fleet scale <jobId> <maxBots>`, `/fleet add <jobId> <bot>`, `/fleet remove <jobId> <bot>`,
   `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet reload`.
