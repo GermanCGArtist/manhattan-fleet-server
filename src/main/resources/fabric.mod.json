@@ -3,7 +3,7 @@
   "id": "manhattan-fleet-server",
   "version": "${version}",
   "name": "Manhattan Fleet Server",
-  "description": "Lean server-side Fabric coordinator for multi-bot Manhattan fleets: project job queues, lease-based chunk claiming with rejoin grace, coordinated 1-player sleeping, and shared chest locks.",
+  "description": "Lean server-side Fabric coordinator for multi-bot Manhattan fleets: project job queues, lease-based chunk claiming with rejoin grace, coordinated 1-player sleeping, shared chest locks, and the optional Westside crafting companion (shift-to-grid, recipe list).",
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
@@ -11,6 +11,9 @@
       "dev.manhattan.fleet.server.FleetServerMod"
     ]
   },
+  "mixins": [
+    "manhattan-fleet.mixins.json"
+  ],
   "depends": {
     "fabricloader": ">=0.19.3",
     "fabric-api": "*",

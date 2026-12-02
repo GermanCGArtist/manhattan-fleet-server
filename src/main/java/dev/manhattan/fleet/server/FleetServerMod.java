@@ -9,6 +9,9 @@ import com.google.gson.reflect.TypeToken;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import dev.manhattan.fleet.server.FleetModels.*;
+import dev.manhattan.fleet.westside.WestsideRecipes;
+import dev.manhattan.fleet.westside.WestsideState;
+import dev.manhattan.fleet.westside.WestsideWire;
 import dev.manhattan.fleet.wire.FleetWire;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
@@ -74,6 +77,7 @@ public final class FleetServerMod implements ModInitializer {
         configPath = FabricLoader.getInstance().getConfigDir().resolve("manhattan-fleet.json");
         config = FleetConfig.loadOrCreate(configPath);
         manager = new FleetManager(config, System::currentTimeMillis);
+        WestsideState.setEnabled(config.westsideEnabled);
 
         PayloadTypeRegistry.serverboundPlay().register(FleetPayload.TYPE, FleetPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(FleetPayload.TYPE, FleetPayload.CODEC);
@@ -81,14 +85,21 @@ public final class FleetServerMod implements ModInitializer {
         ServerPlayNetworking.registerGlobalReceiver(FleetPayload.TYPE, (payload, context) -> {
             ServerPlayer player = context.player();
             MinecraftServer server = context.server();
-            server.execute(() -> {
+            Runnable task = () -> {
                 try {
                     handlePacket(server, player, payload.json());
                 } catch (RuntimeException e) {
                     LOG.error("[Fleet] Message from {} failed: {}", player.getGameProfile().name(), e.toString(), e);
                     sendError(player, "Fleet server could not handle a message: " + e);
                 }
-            });
+            };
+            // Already on the server thread (Fabric runs play payload handlers there): handle it now, so a
+            // westside_pattern is in place before a container click the client sent right after it.
+            if (server.isSameThread()) {
+                task.run();
+            } else {
+                server.execute(task);
+            }
         });
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
@@ -105,6 +116,7 @@ public final class FleetServerMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             packetReassembler.clearAll();
+            WestsideState.clearAll();
             if (store != null) {
                 saveProjects();
                 store.saveNowAndFlush(manager.exportState());
@@ -117,6 +129,7 @@ public final class FleetServerMod implements ModInitializer {
             String uuid = player.getUUID().toString();
             intentRate.remove(uuid);
             packetReassembler.clearSender(uuid);
+            WestsideState.clear(player.getUUID());
             SleepCoordinator.SleepOrder nextSleeper = manager.disconnectBot(uuid);
             if (nextSleeper != null) {
                 sendSleepOrder(server, nextSleeper);
@@ -256,6 +269,9 @@ public final class FleetServerMod implements ModInitializer {
                 welcome.add("snapshot", GSON.toJsonTree(manager.snapshot()));
                 welcome.add("hazards", GSON.toJsonTree(manager.hazards()));
                 welcome.add("chests", GSON.toJsonTree(manager.chestCoordinator().snapshot()));
+                if (WestsideState.enabled()) {
+                    welcome.add(WestsideWire.WELCOME_KEY, westsideCapabilities(player));
+                }
                 send(player, FleetWire.WELCOME, welcome);
                 snapshotDirty = true;
             }
@@ -562,6 +578,30 @@ public final class FleetServerMod implements ModInitializer {
                 snapshotDirty = true;
             }
 
+            case WestsideWire.HELLO -> {
+                if (!WestsideState.enabled()) return;
+                WestsideState.setShiftToGrid(player.getUUID(), getBool(body, "shiftToGrid", false));
+                send(player, WestsideWire.WELCOME, westsideCapabilities(player));
+            }
+
+            case WestsideWire.RECIPES_REQ -> {
+                if (!WestsideState.enabled()) return;
+                sendWestsideRecipes(server, player, getStr(body, "requestId", ""), getStr(body, "knownHash", ""));
+            }
+
+            case WestsideWire.PATTERN -> {
+                if (!WestsideState.enabled()) return;
+                List<Integer> slots = new java.util.ArrayList<>();
+                if (body.has("slots") && body.get("slots").isJsonArray()) {
+                    for (JsonElement e : body.getAsJsonArray("slots")) {
+                        if (slots.size() >= WestsideWire.MAX_PATTERN_SLOTS) break;
+                        slots.add(e.getAsInt());
+                    }
+                }
+                WestsideState.setPattern(player.getUUID(), getInt(body, "containerId", -1),
+                        getStr(body, "item", ""), slots);
+            }
+
             case FleetWire.PATH_INTENT -> relayPathIntent(server, player, uuid, name, dim, body, now);
 
             case FleetWire.HAZARD_REPORT -> {
@@ -614,6 +654,34 @@ public final class FleetServerMod implements ModInitializer {
             if (!p.level().dimension().identifier().toString().equals(dim)) continue;
             if (p.distanceToSqr(from) > r2) continue;
             ServerPlayNetworking.send(p, payload);
+        }
+    }
+
+    /** {@code {version, shiftToGrid, recipes}}: what Westside offers, and whether this player opted in. */
+    private static JsonObject westsideCapabilities(ServerPlayer player) {
+        JsonObject caps = new JsonObject();
+        caps.addProperty("version", WestsideWire.VERSION);
+        caps.addProperty("shiftToGrid", true);
+        caps.addProperty("recipes", true);
+        caps.addProperty("shiftToGridActive", WestsideState.shiftToGrid(player.getUUID()));
+        return caps;
+    }
+
+    /** Sends the crafting recipe list in parts, or one "unchanged" part when the client already has it. */
+    private void sendWestsideRecipes(MinecraftServer server, ServerPlayer player, String requestId, String knownHash) {
+        WestsideRecipes.RecipeList list = WestsideRecipes.get(server);
+        boolean unchanged = list.hash().equals(knownHash);
+        int parts = unchanged ? 1 : list.parts().size();
+        for (int i = 0; i < parts; i++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("requestId", requestId);
+            body.addProperty("hash", list.hash());
+            body.addProperty("part", i);
+            body.addProperty("parts", parts);
+            body.addProperty("total", list.total());
+            body.addProperty("unchanged", unchanged);
+            body.add("recipes", unchanged ? new JsonArray() : list.parts().get(i));
+            send(player, WestsideWire.RECIPES, body);
         }
     }
 
@@ -894,6 +962,7 @@ public final class FleetServerMod implements ModInitializer {
                 .then(Commands.literal("reload").executes(ctx -> {
                     config = FleetConfig.loadOrCreate(configPath);
                     manager.updateConfig(config);
+                    WestsideState.setEnabled(config.westsideEnabled);
                     ctx.getSource().sendSuccess(() -> Component.literal("[Fleet] Reloaded config/manhattan-fleet.json"), false);
                     return 1;
                 }))

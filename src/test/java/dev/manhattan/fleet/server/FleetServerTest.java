@@ -34,6 +34,7 @@ public final class FleetServerTest {
         testRetryFailedChunksAndReasons();
         passed += FleetReliabilityTest.runAll();
         passed += RecordingCoordinatorTest.runAll();
+        passed += WestsideTest.runAll();
         System.out.println("FleetServerTest: ALL " + passed + " tests passed.");
     }
 

@@ -43,6 +43,75 @@ Needs Manhattan 2.15.0+ on every client (an older client gets a message naming b
 - **Owner index:** claims, renewals and releases no longer scan every chunk of every job.
 - **Compressed & chunked packets (0.2.1+):** large Fleet job payloads are automatically gzip-compressed and chunked under Minecraft's 32 KB C2S packet limit.
 
+## Westside companion (optional)
+
+Westside is Manhattan's inventory/crafting engine (`dev.westside`). It works on any vanilla server with plain
+clicks; when this mod is present it gets two extras: **shift-to-grid** (one shift-click fills a crafting grid) and
+the **exact server recipe list**. Turn it off with `"westsideEnabled": false` in the config (`/fleet reload`).
+
+Westside messages use the normal fleet envelope `{"v": 3, "type": "...", "body": {...}}` on `manhattan_fleet:msg`
+(large ones are gzip-chunked as `packet_chunk` like every other message). Their names live in
+`dev/manhattan/fleet/westside/WestsideWire.java`, not in `FleetWire.java`, so the shared wire contract stays
+byte-identical with Manhattan; a server without the companion never advertises it and ignores `westside_*`.
+
+**Capabilities.** The fleet `welcome` carries
+
+```json
+"westside": {"version": 1, "shiftToGrid": true, "recipes": true, "shiftToGridActive": false}
+```
+
+No `westside` key means no companion: use plain clicks.
+
+**Client → server**
+
+| type | body | effect |
+|---|---|---|
+| `westside_hello` | `{"shiftToGrid": true}` | Opts this player in (or out with `false`) of shift-to-grid. Answered with `westside_welcome`. Cleared on disconnect. |
+| `westside_recipes_req` | `{"requestId": "r1", "knownHash": "<hash or empty>"}` | Asks for the recipe list. Answered with `westside_recipes`. |
+| `westside_pattern` | `{"containerId": 3, "item": "minecraft:oak_planks", "slots": [1, 2, 4, 5]}` | Empty grid slots (menu slot indices) a shift-click of `item` may fill. One message per item; a pattern for another `containerId` replaces all older ones; `slots: []` forgets that item; `item: ""` forgets all. At most 9 slots. |
+
+**Server → client**
+
+| type | body |
+|---|---|
+| `westside_welcome` | `{"version": 1, "shiftToGrid": true, "recipes": true, "shiftToGridActive": true}` (`shiftToGridActive` = this player's opt-in now in effect) |
+| `westside_recipes` | `{"requestId", "hash", "part": 0, "parts": 3, "total": 1100, "unchanged": false, "recipes": [...]}` |
+
+`westside_recipes` comes in `parts` messages (`part` 0..parts-1, in order; each packs up to ~192 KB of recipe
+JSON). When `knownHash` equals the current `hash`, a single part with `unchanged: true` and no recipes is sent. Each
+recipe:
+
+```json
+{"id": "minecraft:oak_planks", "output": "minecraft:oak_planks", "count": 4, "shaped": false,
+ "width": 0, "height": 0, "cells": [["minecraft:oak_log", "minecraft:oak_wood", "..."]],
+ "remainders": {}}
+{"id": "minecraft:cake", "output": "minecraft:cake", "count": 1, "shaped": true, "width": 3, "height": 3,
+ "cells": [["minecraft:milk_bucket"], ["minecraft:milk_bucket"], ["minecraft:milk_bucket"],
+           ["minecraft:sugar"], ["minecraft:egg"], ["minecraft:sugar"],
+           ["minecraft:wheat"], ["minecraft:wheat"], ["minecraft:wheat"]],
+ "remainders": {"minecraft:milk_bucket": "minecraft:bucket"}}
+```
+
+- Only plain shaped and shapeless crafting recipes; special/custom types (dyeing, map cloning, firework, transmute,
+  ...) are skipped. Recipes are sorted by `id`; the list is rebuilt after `/reload`.
+- `cells` of a shaped recipe: `width × height` entries row by row, `null` for an empty cell. Of a shapeless recipe:
+  one entry per ingredient (no `null`), `width` and `height` are 0.
+- Each cell is the explicit set of item ids that satisfy it (tags expanded, sorted).
+- `remainders` maps an ingredient item to what stays in the grid after crafting (e.g. bucket).
+
+**Shift-to-grid** (opted-in players only; everyone else keeps vanilla shift-click). In a crafting table or the
+player's own 2×2 grid, a shift-click on a main-inventory or hotbar slot:
+
+1. spreads the stack over the grid slots that already hold the same item (same components);
+2. if none do, over the empty grid slots the pending `westside_pattern` marks for that item in this menu (the
+   pattern for that item is then used up);
+3. if neither applies, vanilla shift-click runs.
+
+The split is even, in whole rounds: the grid slots at the lowest count are all raised by the same amount, never
+past the item's stack size; what would make them uneven stays in the source slot (10 into 3 empty slots → 3/3/3,
+1 left; 2 into 3 slots → nothing moves). Send `westside_pattern` before the click; payloads and clicks are
+handled in the order they arrive.
+
 ## Related Suite Mods
 
 - **[Manhattan](https://github.com/GermanCGArtist/Manhattan)** — Client automation scripting, Midtown path engine, and fleet UI
@@ -67,7 +136,8 @@ Manhattan's copy; `./gradlew fleetTest` compares both when the checkouts sit sid
   "sleepTimeoutSeconds": 60,
   "maxChunkRetries": 3,
   "deferCooldownSeconds": 10,
-  "recordingFailureCooldownSeconds": 60
+  "recordingFailureCooldownSeconds": 60,
+  "westsideEnabled": true
 }
 ```
 

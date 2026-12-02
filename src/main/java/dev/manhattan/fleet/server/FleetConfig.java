@@ -28,6 +28,8 @@ public final class FleetConfig {
     public int maxChunkRetries = 3;
     public int deferCooldownSeconds = 10;
     public int recordingFailureCooldownSeconds = 60;
+    /** Offers the optional Westside companion (shift-to-grid, recipe list) to Manhattan clients. */
+    public boolean westsideEnabled = true;
 
     public void ensureInitialized() {
         if (editors == null) editors = new ArrayList<>();
