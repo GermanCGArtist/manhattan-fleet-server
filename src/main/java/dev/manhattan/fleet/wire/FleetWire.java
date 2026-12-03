@@ -33,8 +33,9 @@ public final class FleetWire {
     /**
      * Version 2: lease epochs, acknowledged reports, work hand-off, path intents, hazards, chest stock.
      * Version 3: coordinated Flashback replay recording ({@link #RECORDING_ORDER}, {@link #RECORDING_STATUS}).
+     * Version 4: the Harlem road database ({@link #ROAD_EDIT}, {@link #ROAD_REPORT}, {@link #ROAD_SYNC}).
      */
-    public static final int PROTOCOL_VERSION = 3;
+    public static final int PROTOCOL_VERSION = 4;
     /** Oldest protocol version a peer may speak and still be served. */
     public static final int MIN_COMPATIBLE_VERSION = 2;
 
@@ -82,6 +83,10 @@ public final class FleetWire {
     public static final String RESERVE_ITEMS = "reserve_items";
     /** Live recording status / exported clip report from a recording bot. */
     public static final String RECORDING_STATUS = "recording_status";
+    /** A change to the road database: {"op": upsert_road | delete_road | upsert_junction | ..., "data": {...}}. */
+    public static final String ROAD_EDIT = "road_edit";
+    /** A bot could not pass a road segment: the server marks it DEGRADED and keeps the report. */
+    public static final String ROAD_REPORT = "road_report";
 
     // ------------------------------------------------------------------ server -> client
     public static final String WELCOME = "welcome";
@@ -100,6 +105,8 @@ public final class FleetWire {
     public static final String RESERVE_REPLY = "reserve_reply";
     /** Directs a Flashback-capable bot to START, STOP, or ROTATE a job replay recording. */
     public static final String RECORDING_ORDER = "recording_order";
+    /** The whole road database {"revision", "db"}: after welcome and after every change. */
+    public static final String ROAD_SYNC = "road_sync";
 
     // ------------------------------------------------------------------ chunk outcomes
     public static final String OUTCOME_DONE = "DONE";
@@ -120,15 +127,17 @@ public final class FleetWire {
     public static final int MAX_HAZARDS = 200;
     /** How long an item reservation holds before it lapses. */
     public static final long RESERVATION_TTL_MS = 90_000L;
+    /** Road damage reports the server keeps (the oldest go first). */
+    public static final int MAX_ROAD_REPORTS = 200;
 
     /**
      * A short text that changes whenever the message set changes. Peers exchange it in {@link #HELLO} and
      * {@link #WELCOME} and log a warning when it differs although the version matches.
      */
-    public static final String SCHEMA = "fleet-v3:hello,heartbeat,claim_work,chunk_report,chest_report,chest_lock,"
-            + "sleep_status,submit_job,job_control,worker_control,path_intent,hazard_report,stock_report,reserve_items,recording_status,packet_chunk|"
+    public static final String SCHEMA = "fleet-v4:hello,heartbeat,claim_work,chunk_report,chest_report,chest_lock,"
+            + "sleep_status,submit_job,job_control,worker_control,path_intent,hazard_report,stock_report,reserve_items,recording_status,road_edit,road_report,packet_chunk|"
             + "welcome,fleet_snapshot,work_lease,report_ack,sleep_order,chest_sync,chest_lock_reply,worker_command,"
-            + "job_ack,error,peer_paths,hazard_sync,stock_sync,reserve_reply,recording_order,packet_chunk";
+            + "job_ack,error,peer_paths,hazard_sync,stock_sync,reserve_reply,recording_order,road_sync,packet_chunk";
 
     /** True when a peer speaking {@code version} can be served. */
     public static boolean isCompatible(int version) {

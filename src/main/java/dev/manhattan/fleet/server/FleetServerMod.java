@@ -55,6 +55,7 @@ public final class FleetServerMod implements ModInitializer {
     private FleetManager manager;
     private Path configPath;
     private FleetStore store;
+    private final RoadCoordinator roads = new RoadCoordinator();
     private int tickCounter;
     private boolean snapshotDirty;
     private int ticksSinceSnapshot;
@@ -112,6 +113,7 @@ public final class FleetServerMod implements ModInitializer {
                 LOG.error("[Fleet] {}", res.message());
             }
             manager.importState(res.state());
+            LOG.info("[Fleet] {}", roads.load(server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("manhattan-roads.json")));
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
@@ -122,6 +124,7 @@ public final class FleetServerMod implements ModInitializer {
                 store.saveNowAndFlush(manager.exportState());
                 store.close();
             }
+            roads.close();
         });
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
@@ -273,6 +276,7 @@ public final class FleetServerMod implements ModInitializer {
                     welcome.add(WestsideWire.WELCOME_KEY, westsideCapabilities(player));
                 }
                 send(player, FleetWire.WELCOME, welcome);
+                if (version >= 4) send(player, FleetWire.ROAD_SYNC, roads.syncBody());
                 snapshotDirty = true;
             }
 
@@ -613,6 +617,21 @@ public final class FleetServerMod implements ModInitializer {
             }
 
             case FleetWire.PATH_INTENT -> relayPathIntent(server, player, uuid, name, dim, body, now);
+
+            case FleetWire.ROAD_EDIT -> {
+                if (!isEditorAllowed(player)) {
+                    sendError(player, "Only operators may change the road database.");
+                    send(player, FleetWire.ROAD_SYNC, roads.syncBody());
+                } else if (roads.applyEdit(body)) {
+                    broadcastToConnected(server, FleetWire.ROAD_SYNC, roads.syncBody());
+                } else {
+                    send(player, FleetWire.ROAD_SYNC, roads.syncBody());
+                }
+            }
+
+            case FleetWire.ROAD_REPORT -> {
+                if (roads.applyReport(body, name)) broadcastToConnected(server, FleetWire.ROAD_SYNC, roads.syncBody());
+            }
 
             case FleetWire.HAZARD_REPORT -> {
                 int hx = body.has("x") ? body.get("x").getAsInt() : player.getBlockX();

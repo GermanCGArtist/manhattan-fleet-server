@@ -36,6 +36,7 @@ public final class FleetServerTest {
         passed += FleetReliabilityTest.runAll();
         passed += RecordingCoordinatorTest.runAll();
         passed += WestsideTest.runAll();
+        passed += RoadCoordinatorTest.runAll();
         System.out.println("FleetServerTest: ALL " + passed + " tests passed.");
     }
 

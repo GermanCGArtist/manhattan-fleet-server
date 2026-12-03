@@ -33,6 +33,11 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
   `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet queue`, `/fleet move <jobId> <up|down|top|bottom>`,
   `/fleet pin <bot> <jobId>`, `/fleet unpin <bot>`, `/fleet reload`.
 
+- **Harlem roads (0.4.0+, protocol v4):** the server keeps Manhattan's road database
+  (`<world>/data/manhattan-roads.json`, with `.bak`), applies edits from operators (`road_edit`; an older change to
+  a road loses) and damage reports from bots (`road_report`: the piece becomes DEGRADED), and sends the whole
+  database to every bot after welcome and after each change (`road_sync`).
+
 ## Reliability (protocol v2, 0.2.0+)
 
 Needs Manhattan 2.15.0+ on every client (an older client gets a message naming both versions).
