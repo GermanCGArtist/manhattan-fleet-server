@@ -32,6 +32,7 @@ public final class FleetServerTest {
         testDynamicScalingPoolJob();
         testDynamicScalingExplicitJob();
         testRetryFailedChunksAndReasons();
+        passed += FleetQueueTest.runAll();
         passed += FleetReliabilityTest.runAll();
         passed += RecordingCoordinatorTest.runAll();
         passed += WestsideTest.runAll();
@@ -612,11 +613,14 @@ public final class FleetServerTest {
                 }
             }
         }
+        // Bot5 was added by an editor, which pins it (0.3.0): pinned bots are not counted out by the limit.
+        assertTrue(job.jobId.equals(fm.bot("u5").pinnedJobId), "an added worker is pinned to the job");
         int working = 0;
-        for (String u : List.of("u1", "u3", "u4", "u5")) {
+        for (String u : List.of("u1", "u3", "u4")) {
             if (!fm.claimWork(u, "minecraft:overworld", 0, 64, 0, null).idle) working++;
         }
-        assertTrue(working == 2, "only two bots get new chunks after scale down, got " + working);
+        assertTrue(working == 2, "only two pool bots get new chunks after scale down, got " + working);
+        assertTrue(!fm.claimWork("u5", "minecraft:overworld", 0, 64, 0, null).idle, "the pinned Bot5 keeps working");
 
         // Add Bot2 back: no longer excluded.
         assertTrue(fm.addWorkerToJob(job.jobId, "Bot2"), "re-add Bot2");

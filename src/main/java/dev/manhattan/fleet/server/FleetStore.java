@@ -56,6 +56,7 @@ public final class FleetStore {
         public List<String> tags = new ArrayList<>();
         public boolean held;
         public String activeJobId;
+        public String pinnedJobId;
         public int[] assignedBed;
     }
 

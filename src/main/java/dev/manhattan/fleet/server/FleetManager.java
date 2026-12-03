@@ -156,6 +156,7 @@ public final class FleetManager {
             }
         }
         jobCounter = Math.max(jobCounter, maxNum + 1);
+        normalizeQueuePositions();
         rebuildOwnerIndex();
         for (FleetJob job : jobs.values()) checkJobCompletion(job);
     }
@@ -176,6 +177,7 @@ public final class FleetManager {
                 b.tags = pb.tags != null ? new ArrayList<>(pb.tags) : new ArrayList<>();
                 b.held = pb.held;
                 b.activeJobId = pb.activeJobId;
+                b.pinnedJobId = pb.pinnedJobId;
                 b.assignedBed = pb.assignedBed != null && pb.assignedBed.length == 3 ? pb.assignedBed.clone() : null;
                 b.online = false;
                 b.phase = b.held ? "HELD" : "OFFLINE";
@@ -203,6 +205,7 @@ public final class FleetManager {
             pb.tags = new ArrayList<>(b.tags);
             pb.held = b.held;
             pb.activeJobId = b.activeJobId;
+            pb.pinnedJobId = b.pinnedJobId;
             pb.assignedBed = b.assignedBed;
             st.bots.add(pb);
         }
@@ -493,6 +496,7 @@ public final class FleetManager {
         job.recording.ensureInitialized();
         job.createdBy = createdBy != null ? createdBy : "";
         job.createdAtMs = now;
+        job.queuePos = nextQueuePos();
         if (bedPool != null) {
             for (int[] b : bedPool) {
                 if (b != null && b.length == 3) {
@@ -567,6 +571,7 @@ public final class FleetManager {
         if (job == null || job.status == JobStatus.CANCELLED) return List.of();
         Set<String> affected = new LinkedHashSet<>();
         job.status = JobStatus.CANCELLED;
+        clearPinsTo(jobId);
         for (ChunkEntry ce : job.chunks.values()) {
             if (ce.state == ChunkState.CLAIMED || ce.state == ChunkState.DISCONNECTED_GRACE) {
                 if (ce.ownerUuid != null) affected.add(ce.ownerUuid);
@@ -610,6 +615,7 @@ public final class FleetManager {
                 for (ChunkEntry ce : job.chunks.values()) {
                     if (ce.ownerUuid != null) clearChunkOwner(job, ce, ce.state);
                 }
+                clearPinsTo(job.jobId);
                 it.remove();
                 removed++;
             }
@@ -641,15 +647,23 @@ public final class FleetManager {
         return true;
     }
 
-    /** Releases a worker's current chunk and steers it immediately onto {@code targetJobId}. */
+    /**
+     * Pins a worker to {@code targetJobId}: its current chunk goes back to the queue and from now on it only works on
+     * that job, whatever the queue order, distance, pool tag or bot limit say, until the job ends or the worker is
+     * unpinned. (Before 0.3.0 this was only a preference the next claim could ignore: a bot that died or reconnected
+     * went straight back to its old job.) A paused job keeps its pinned bots waiting.
+     */
     public boolean reassignWorker(String botUuid, String targetJobId) {
         BotRecord bot = bots.get(botUuid);
         FleetJob target = jobs.get(targetJobId);
-        if (bot == null || target == null || target.status != JobStatus.ACTIVE) return false;
+        if (bot == null || target == null) return false;
+        if (target.status != JobStatus.ACTIVE && target.status != JobStatus.PAUSED) return false;
         releaseAllChunksForBot(botUuid);
         bot.held = false;
         bot.activeChunkKey = null;
         bot.activeJobId = targetJobId;
+        bot.pinnedJobId = targetJobId;
+        bot.idleReason = "";
         bot.phase = "IDLE";
         if (target.assignment.mode == AssignmentMode.EXPLICIT) {
             boolean listed = false;
@@ -666,6 +680,136 @@ public final class FleetManager {
         }
         dirty = true;
         return true;
+    }
+
+    /** Sends a pinned worker back to the queue. Returns false for an unknown bot. */
+    public boolean unpinWorker(String botUuid) {
+        BotRecord bot = bots.get(botUuid);
+        if (bot == null) return false;
+        bot.pinnedJobId = null;
+        dirty = true;
+        return true;
+    }
+
+    private void clearPinsTo(String jobId) {
+        for (BotRecord b : bots.values()) {
+            if (jobId.equals(b.pinnedJobId)) {
+                b.pinnedJobId = null;
+                dirty = true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Queue order
+
+    /** Jobs in queue order: lowest {@code queuePos} first, then oldest first. */
+    public List<FleetJob> orderedJobs() {
+        List<FleetJob> out = new ArrayList<>(jobs.values());
+        out.sort(Comparator.comparingLong((FleetJob j) -> j.queuePos).thenComparingLong(j -> j.createdAtMs));
+        return out;
+    }
+
+    private long nextQueuePos() {
+        long max = 0;
+        for (FleetJob j : jobs.values()) max = Math.max(max, j.queuePos);
+        return max + 1;
+    }
+
+    /** Jobs saved by servers before 0.3.0 have no queue position: give them one in submit order. */
+    private void normalizeQueuePositions() {
+        List<FleetJob> list = new ArrayList<>(jobs.values());
+        list.sort(Comparator.comparingLong((FleetJob j) -> j.queuePos <= 0 ? Long.MAX_VALUE : j.queuePos)
+                .thenComparingLong(j -> j.createdAtMs));
+        long pos = 1;
+        for (FleetJob j : list) {
+            if (j.queuePos != pos) {
+                j.queuePos = pos;
+                dirty = true;
+            }
+            pos++;
+        }
+    }
+
+    /**
+     * Puts the listed jobs in this order (first = worked on first). Jobs not listed keep their relative order and go
+     * after them. Unknown ids are ignored. Returns false when nothing was listed that exists.
+     */
+    public boolean reorderJobs(List<String> jobIds) {
+        if (jobIds == null) return false;
+        List<FleetJob> listed = new ArrayList<>();
+        for (String id : jobIds) {
+            FleetJob j = id == null ? null : jobs.get(id);
+            if (j != null && !listed.contains(j)) listed.add(j);
+        }
+        if (listed.isEmpty()) return false;
+        List<FleetJob> rest = orderedJobs();
+        rest.removeAll(listed);
+        long pos = 1;
+        for (FleetJob j : listed) j.queuePos = pos++;
+        for (FleetJob j : rest) j.queuePos = pos++;
+        dirty = true;
+        return true;
+    }
+
+    /**
+     * Moves a job in the queue: {@code "up"}, {@code "down"}, {@code "top"} or {@code "bottom"}.
+     * Returns false for an unknown job or direction.
+     */
+    public boolean moveJob(String jobId, String where) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null || where == null) return false;
+        List<FleetJob> order = orderedJobs();
+        int i = order.indexOf(job);
+        int target = switch (where.toLowerCase(Locale.ROOT)) {
+            case "up" -> Math.max(0, i - 1);
+            case "down" -> Math.min(order.size() - 1, i + 1);
+            case "top" -> 0;
+            case "bottom" -> order.size() - 1;
+            default -> -1;
+        };
+        if (target < 0) return false;
+        order.remove(i);
+        order.add(target, job);
+        List<String> ids = new ArrayList<>();
+        for (FleetJob j : order) ids.add(j.jobId);
+        return reorderJobs(ids);
+    }
+
+    /** Makes a job wait until every job above it is finished (or lets it overlap again). */
+    public boolean setWaitForPrevious(String jobId, boolean wait) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null) return false;
+        job.waitForPrevious = wait;
+        dirty = true;
+        return true;
+    }
+
+    /** Sets how far (blocks) a bot may be from a chunk of this job to be given it; 0 = any distance. */
+    public boolean setMaxDistance(String jobId, int maxDistance) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null || maxDistance < 0) return false;
+        AssignmentPolicy p = copyPolicy(job.assignment);
+        p.maxDistance = maxDistance;
+        updateAssignmentAndEvict(jobId, p);
+        return true;
+    }
+
+    /** Records what a bot's client says it is doing (shown in the roster). */
+    public void setBotStep(String uuid, String step) {
+        BotRecord bot = bots.get(uuid);
+        if (bot == null) return;
+        String clean = step == null ? "" : step.strip();
+        if (clean.length() > 120) clean = clean.substring(0, 117) + "...";
+        bot.step = clean;
+    }
+
+    /** The first job above {@code job} in the queue that is not finished yet, or null. */
+    private FleetJob unfinishedBefore(FleetJob job) {
+        for (FleetJob j : orderedJobs()) {
+            if (j == job) return null;
+            if (j.status == JobStatus.ACTIVE || j.status == JobStatus.PAUSED) return j;
+        }
+        return null;
     }
 
     private void releaseAllChunksForBot(String botUuid) {
@@ -763,6 +907,9 @@ public final class FleetManager {
             bot.held = false;
             if ("HELD".equals(bot.phase)) bot.phase = "IDLE";
             if (bot.activeChunkKey == null) bot.activeJobId = jobId;
+            // the editor put this bot on this job: it stays there (a chunk it holds elsewhere is finished first)
+            bot.pinnedJobId = jobId;
+            bot.idleReason = "";
         }
         dirty = true;
         return true;
@@ -785,6 +932,7 @@ public final class FleetManager {
             p.excludedBots.add(bot != null && bot.name != null && !bot.name.isBlank() ? bot.name : nameOrUuid);
         }
         List<String> evicted = updateAssignmentAndEvict(jobId, p);
+        if (bot != null && jobId.equals(bot.pinnedJobId)) bot.pinnedJobId = null;
         return bot != null && evicted != null && evicted.contains(bot.uuid);
     }
 
@@ -856,34 +1004,121 @@ public final class FleetManager {
             return grantChunk(bot, job, ce, knownProjectHash, now, wasGrace, false);
         }
 
-        // 2. Build ordered list of active jobs in this dimension: sticky job first, then by priority desc / createdAt asc.
-        List<FleetJob> candidates = new ArrayList<>();
-        for (FleetJob job : jobs.values()) {
-            if (job.status == JobStatus.ACTIVE && job.dimension.equals(bot.dimension) && job.projectJson != null) {
-                candidates.add(job);
+        // 2. Pinned by an editor: only that job, whatever the queue order, distance, tag or bot limit say.
+        if (bot.pinnedJobId != null) {
+            FleetJob pinned = jobs.get(bot.pinnedJobId);
+            if (pinned == null || pinned.status == JobStatus.DONE || pinned.status == JobStatus.CANCELLED) {
+                bot.pinnedJobId = null; // the job ended: back to the queue
+                dirty = true;
+            } else {
+                String why;
+                if (pinned.status == JobStatus.PAUSED) {
+                    why = "pinned to " + pinned.jobId + ", which is paused";
+                } else if (pinned.projectJson == null) {
+                    why = "pinned to " + pinned.jobId + ", whose project file is missing on the server";
+                } else if (!pinned.dimension.equals(bot.dimension)) {
+                    why = "pinned to " + pinned.jobId + " in " + shortDim(pinned.dimension) + "; the bot is in "
+                            + shortDim(bot.dimension);
+                } else {
+                    ChunkEntry chosen = pickChunkForBot(bot, pinned, now, true);
+                    if (chosen != null) return grantChunk(bot, pinned, chosen, knownProjectHash, now, false, true);
+                    why = "pinned to " + pinned.jobId + ": " + noFreeChunkReason(pinned, now);
+                }
+                return idle(bot, why);
             }
         }
-        String stickyJobId = bot.activeJobId;
-        candidates.sort((a, b) -> {
-            boolean aSticky = a.jobId.equals(stickyJobId);
-            boolean bSticky = b.jobId.equals(stickyJobId);
-            if (aSticky != bSticky) return aSticky ? -1 : 1;
-            int cmp = Integer.compare(b.assignment.priority, a.assignment.priority);
-            if (cmp != 0) return cmp;
-            return Long.compare(a.createdAtMs, b.createdAtMs);
-        });
 
-        for (FleetJob job : candidates) {
-            if (!isBotEligibleForJob(bot, job)) continue;
-            ChunkEntry chosen = pickChunkForBot(bot, job, now);
+        // 3. The queue, in order: the first job (from the top) that has a chunk for this bot gets it. A job further
+        //    down only gets the bots the jobs above it cannot use (bot limit reached, every free chunk taken).
+        List<String> skipped = new ArrayList<>();
+        for (FleetJob job : orderedJobs()) {
+            if (job.status != JobStatus.ACTIVE) continue;
+            if (job.projectJson == null) {
+                skipped.add(job.jobId + ": project file missing");
+                continue;
+            }
+            if (!job.dimension.equals(bot.dimension)) continue;
+            if (job.waitForPrevious) {
+                FleetJob before = unfinishedBefore(job);
+                if (before != null) {
+                    skipped.add(job.jobId + ": waits for " + before.jobId);
+                    continue;
+                }
+            }
+            if (!isBotAllowedOnJob(bot, job)) {
+                skipped.add(job.jobId + ": " + notAllowedReason(job));
+                continue;
+            }
+            if (job.assignment.mode != AssignmentMode.EXPLICIT && ownersOf(job, bot.uuid) >= job.assignment.maxBots) {
+                skipped.add(job.jobId + ": full (" + job.assignment.maxBots + " bots)");
+                continue;
+            }
+            ChunkEntry chosen = pickChunkForBot(bot, job, now, false);
             if (chosen != null) {
                 return grantChunk(bot, job, chosen, knownProjectHash, now, false, true);
             }
+            skipped.add(job.jobId + ": " + noChunkForBotReason(bot, job, now));
         }
+        return idle(bot, skipped.isEmpty() ? "no active job in " + shortDim(bot.dimension)
+                : String.join("; ", skipped.subList(0, Math.min(4, skipped.size())))
+                + (skipped.size() > 4 ? "; +" + (skipped.size() - 4) + " more" : ""));
+    }
 
+    private WorkGrant idle(BotRecord bot, String why) {
         bot.activeChunkKey = null;
         bot.phase = "IDLE";
+        bot.idleReason = why == null ? "" : why;
         return WorkGrant.idle();
+    }
+
+    private static String shortDim(String dim) {
+        if (dim == null) return "?";
+        int c = dim.indexOf(':');
+        return c >= 0 ? dim.substring(c + 1) : dim;
+    }
+
+    private static String notAllowedReason(FleetJob job) {
+        AssignmentPolicy p = job.assignment;
+        if (p.mode == AssignmentMode.EXPLICIT) return "not on its bot list";
+        if (p.poolTag != null && !p.poolTag.isBlank()) return "needs pool tag '" + p.poolTag + "'";
+        return "bot excluded";
+    }
+
+    /** Why a job that would take this bot has no chunk for it right now. */
+    private String noChunkForBotReason(BotRecord bot, FleetJob job, long nowMs) {
+        int maxDist = job.assignment.mode == AssignmentMode.AUTO_POOL ? job.assignment.maxDistance : 0;
+        if (maxDist > 0) {
+            double nearest = Double.MAX_VALUE;
+            boolean anyFree = false;
+            for (ChunkEntry ce : job.chunks.values()) {
+                if (!isFreeNow(ce, nowMs)) continue;
+                anyFree = true;
+                nearest = Math.min(nearest, Math.sqrt(distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ)));
+            }
+            if (anyFree && nearest > maxDist) {
+                return "too far (" + (int) nearest + " > " + maxDist + " blocks)";
+            }
+        }
+        return noFreeChunkReason(job, nowMs);
+    }
+
+    /** Why a job has no chunk to hand out right now. */
+    private String noFreeChunkReason(FleetJob job, long nowMs) {
+        int held = 0;
+        int cooling = 0;
+        for (ChunkEntry ce : job.chunks.values()) {
+            if (ce.state == ChunkState.CLAIMED || ce.state == ChunkState.DISCONNECTED_GRACE) held++;
+            else if (ce.state == ChunkState.DEFERRED && nowMs < ce.nextRetryAtMs) cooling++;
+        }
+        if (held > 0 && cooling > 0) return held + " chunk(s) taken, " + cooling + " waiting to be retried";
+        if (held > 0) return "every free chunk of this layer is taken (" + held + " in work)";
+        if (cooling > 0) return cooling + " chunk(s) waiting to be retried after a failed try";
+        return "no chunk left to hand out";
+    }
+
+    private boolean isFreeNow(ChunkEntry ce, long nowMs) {
+        if (ce.state == ChunkState.PENDING) return true;
+        return ce.state == ChunkState.DEFERRED && ce.tries < config.maxChunkRetries && nowMs >= ce.nextRetryAtMs;
     }
 
     /** Old entry point (no epoch, no message id): kept for tests and tools. */
@@ -1109,8 +1344,17 @@ public final class FleetManager {
         snap.designatedSleeperName = sleepCoordinator.designatedSleeperName();
         snap.bots.addAll(bots.values());
 
-        for (FleetJob job : jobs.values()) {
+        int queueIndex = 0;
+        long nowMs = clockMs.getAsLong();
+        for (FleetJob job : orderedJobs()) {
             JobSummary js = new JobSummary();
+            js.queueIndex = ++queueIndex;
+            js.waitForPrevious = job.waitForPrevious;
+            js.createdBy = job.createdBy;
+            js.createdAtMs = job.createdAtMs;
+            for (BotRecord b : bots.values()) {
+                if (job.jobId.equals(b.pinnedJobId) && b.name != null) js.pinnedWorkers.add(b.name);
+            }
             js.jobId = job.jobId;
             js.projectId = job.projectId;
             js.projectName = job.projectName;
@@ -1142,6 +1386,7 @@ public final class FleetManager {
                 switch (ce.state) {
                     case DONE -> js.doneChunks++;
                     case FAILED -> js.failedChunks++;
+                    case PENDING, DEFERRED -> js.pendingChunks++;
                     case CLAIMED, DISCONNECTED_GRACE -> {
                         js.claimedChunks++;
                         if (ce.ownerName != null) workerNames.add(ce.ownerName);
@@ -1161,6 +1406,11 @@ public final class FleetManager {
                 }
             }
             js.activeWorkers.addAll(workerNames);
+            if (job.status == JobStatus.ACTIVE && js.claimedChunks == 0 && js.pendingChunks > 0) {
+                js.waitingReason = waitingReason(job, nowMs);
+            } else if (job.status == JobStatus.PAUSED) {
+                js.waitingReason = "paused";
+            }
             // why chunks failed: the most common reasons first, so a job that ended "DONE" with chunks missing says why
             Map<String, Integer> reasons = new LinkedHashMap<>();
             for (ChunkEntry ce : job.chunks.values()) {
@@ -1178,14 +1428,44 @@ public final class FleetManager {
         return snap;
     }
 
-    // ------------------------------------------------------------------ Internals
-
-    private boolean isBotEligibleForJob(BotRecord bot, FleetJob job) {
-        if (!isBotAllowedOnJob(bot, job)) return false;
-        if (job.assignment.mode == AssignmentMode.EXPLICIT) return true;
-        // Enforce maxBots (distinct active/grace owners other than this bot).
-        return ownersOf(job, bot.uuid) < job.assignment.maxBots;
+    /** Why an active job with work left has no bot on it. */
+    private String waitingReason(FleetJob job, long nowMs) {
+        if (job.projectJson == null) return "the project file is missing on the server: resubmit the project";
+        if (job.waitForPrevious) {
+            FleetJob before = unfinishedBefore(job);
+            if (before != null) return "waits until " + before.jobId + " (and every job above) is finished";
+        }
+        int workers = 0, busy = 0, held = 0, pinnedElsewhere = 0, notAllowed = 0;
+        String freeBotReason = null;
+        for (BotRecord b : bots.values()) {
+            if (!b.online || (b.mode != ClientMode.WORKER && b.mode != ClientMode.BOTH)) continue;
+            if (!job.dimension.equals(b.dimension)) continue;
+            workers++;
+            if (b.held) { held++; continue; }
+            if (b.pinnedJobId != null && !b.pinnedJobId.equals(job.jobId)) { pinnedElsewhere++; continue; }
+            if (!isBotAllowedOnJob(b, job)) { notAllowed++; continue; }
+            if (b.activeChunkKey != null) { busy++; continue; }
+            if (freeBotReason == null && b.idleReason != null) {
+                int at = b.idleReason.indexOf(job.jobId + ": ");
+                if (at >= 0) {
+                    String part = b.idleReason.substring(at + job.jobId.length() + 2);
+                    int semi = part.indexOf(';');
+                    freeBotReason = b.name + ": " + (semi >= 0 ? part.substring(0, semi) : part);
+                }
+            }
+        }
+        if (workers == 0) return "no online worker in " + shortDim(job.dimension);
+        if (freeBotReason != null) return freeBotReason;
+        List<String> parts = new ArrayList<>();
+        if (busy > 0) parts.add(busy + " busy on jobs above");
+        if (pinnedElsewhere > 0) parts.add(pinnedElsewhere + " pinned to other jobs");
+        if (held > 0) parts.add(held + " held");
+        if (notAllowed > 0) parts.add(notAllowed + " not allowed (" + notAllowedReason(job) + ")");
+        if (parts.isEmpty()) return noFreeChunkReason(job, nowMs);
+        return "waiting for a free bot: " + String.join(", ", parts);
     }
+
+    // ------------------------------------------------------------------ Internals
 
     /** Whether the job's assignment lets this bot work on it at all (ignores maxBots). */
     private boolean isBotAllowedOnJob(BotRecord bot, FleetJob job) {
@@ -1198,10 +1478,10 @@ public final class FleetManager {
         return p.poolTag == null || p.poolTag.isBlank() || hasTag(bot, p.poolTag);
     }
 
-    private ChunkEntry pickChunkForBot(BotRecord bot, FleetJob job, long nowMs) {
+    private ChunkEntry pickChunkForBot(BotRecord bot, FleetJob job, long nowMs, boolean anyDistance) {
         List<String> eligibleTasks = eligibleTaskIds(job);
         for (String taskId : eligibleTasks) {
-            ChunkEntry picked = pickChunkInTask(bot, job, taskId, nowMs);
+            ChunkEntry picked = pickChunkInTask(bot, job, taskId, nowMs, anyDistance);
             if (picked != null) return picked;
         }
         return null;
@@ -1279,8 +1559,9 @@ public final class FleetManager {
         return parsed;
     }
 
-    private ChunkEntry pickChunkInTask(BotRecord bot, FleetJob job, String activeTaskId, long nowMs) {
-        int maxDist = job.assignment.mode == AssignmentMode.AUTO_POOL ? job.assignment.maxDistance : 0;
+    private ChunkEntry pickChunkInTask(BotRecord bot, FleetJob job, String activeTaskId, long nowMs,
+                                       boolean anyDistance) {
+        int maxDist = !anyDistance && job.assignment.mode == AssignmentMode.AUTO_POOL ? job.assignment.maxDistance : 0;
         double maxDistSq = maxDist > 0 ? (double) maxDist * maxDist : Double.MAX_VALUE;
 
         // Global top-down Y-band gating with 1-layer lookahead:
@@ -1410,6 +1691,7 @@ public final class FleetManager {
         bot.activeJobId = job.jobId;
         bot.activeChunkKey = ce.chunkKey;
         bot.phase = "WORKING";
+        bot.idleReason = "";
 
         int[] bed = assignBedIfNeeded(bot, job);
 
@@ -1479,6 +1761,7 @@ public final class FleetManager {
             }
         }
         job.status = JobStatus.DONE;
+        clearPinsTo(job.jobId);
         dirty = true;
     }
 

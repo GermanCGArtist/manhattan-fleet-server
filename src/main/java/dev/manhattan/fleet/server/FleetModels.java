@@ -52,7 +52,8 @@ public final class FleetModels {
         public List<String> explicitBots = new ArrayList<>();
         public String poolTag = "";
         public int maxBots = 2;
-        public int maxDistance = 500;
+        /** Blocks a bot may be from a chunk to be given it; 0 = any distance (the default since 0.3.0). */
+        public int maxDistance = 0;
         public int priority = 0;
         /** AUTO_POOL: bots (name or uuid) allowed on the job even without the pool tag. */
         public List<String> extraBots = new ArrayList<>();
@@ -162,6 +163,10 @@ public final class FleetModels {
         public long createdAtMs;
         public List<int[]> bedPool = new ArrayList<>();
         public Map<String, ChunkEntry> chunks = new LinkedHashMap<>();
+        /** Place in the server's job queue: bots take work from the lowest position first (0 = not set yet). */
+        public long queuePos;
+        /** Do not start this job before every job above it in the queue is finished (done or cancelled). */
+        public boolean waitForPrevious;
         /** botUuid -> assigned bed [x, y, z] from bedPool. */
         public Map<String, int[]> botBeds = new LinkedHashMap<>();
         public RecordingPolicy recording = new RecordingPolicy();
@@ -214,6 +219,12 @@ public final class FleetModels {
         public String recordingJobId;
         public String recordingSlotId;
         public int recordingElapsedSec;
+        /** Job this bot was assigned to by an editor: it works only there until the job ends or it is unpinned. */
+        public String pinnedJobId;
+        /** What the bot does right now, as its client describes it ("clear_area 7/56", "restocking", ...). */
+        public String step = "";
+        /** Why the last claim found no work for this bot (empty while it works). */
+        public String idleReason = "";
 
         /** The bed from the job's bed pool comes first; the bot's own saved bed is the fallback. */
         public int[] effectiveBed() {
@@ -316,6 +327,17 @@ public final class FleetModels {
         public int segmentSeconds = 600;
         public String recordingSessionId = "";
         public List<RecordingSlot> activeRecorders = new ArrayList<>();
+        /** 1-based place in the queue (jobs are sent in this order). */
+        public int queueIndex;
+        public boolean waitForPrevious;
+        /** Chunks nobody holds yet (pending, or waiting for a retry). */
+        public int pendingChunks;
+        /** Why no bot works on this job right now (empty when one does, or when it is not active). */
+        public String waitingReason = "";
+        /** Bots pinned to this job by an editor. */
+        public List<String> pinnedWorkers = new ArrayList<>();
+        public String createdBy = "";
+        public long createdAtMs;
     }
 
     public static final class PeerClaim {

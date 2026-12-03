@@ -349,6 +349,14 @@ public final class FleetServerMod implements ModInitializer {
                         }
                     }
                     case "scale" -> manager.setMaxBots(jobId, body.has("maxBots") ? body.get("maxBots").getAsInt() : 0);
+                    case "move" -> manager.moveJob(jobId, getStr(body, "where", ""));
+                    case "reorder" -> {
+                        if (body.has("order") && body.get("order").isJsonArray()) {
+                            manager.reorderJobs(GSON.fromJson(body.get("order"), STRING_LIST));
+                        }
+                    }
+                    case "set_wait" -> manager.setWaitForPrevious(jobId, getBool(body, "wait", false));
+                    case "set_range" -> manager.setMaxDistance(jobId, Math.max(0, getInt(body, "maxDistance", 0)));
                     case "add_worker" -> manager.addWorkerToJob(jobId, getStr(body, "bot", ""));
                     case "remove_worker" -> {
                         String bot = getStr(body, "bot", "");
@@ -407,6 +415,7 @@ public final class FleetServerMod implements ModInitializer {
                         }
                     }
                     case "resume" -> manager.resumeWorker(botUuid);
+                    case "unpin" -> manager.unpinWorker(botUuid);
                     case "reassign" -> {
                         if (manager.reassignWorker(botUuid, targetJobId)) {
                             sendWorkerStop(server, botUuid, "", "Reassigned to " + targetJobId + " by " + name);
@@ -450,6 +459,7 @@ public final class FleetServerMod implements ModInitializer {
                         player.getBlockX(), player.getBlockY(), player.getBlockZ(),
                         health, food, freeSlots, inDanger, activeJobId, activeChunkKey, phase, alertSummary, localBed,
                         epoch, hasFlashback, flashbackVersion, recordingJobId, recordingSlotId, recordingElapsedSec);
+                if (body.has("step")) manager.setBotStep(uuid, getStr(body, "step", ""));
             }
 
             case FleetWire.CHUNK_REPORT -> {
@@ -859,12 +869,73 @@ public final class FleetServerMod implements ModInitializer {
                     for (BotRecord b : snap.bots) {
                         String line = "[Fleet] " + b.name + " [" + b.mode + "] " + (b.online ? "online" : "offline")
                                 + (b.held ? ", HELD" : "")
-                                + (b.activeJobId != null ? ", " + b.activeJobId
-                                        + (b.activeChunkKey != null ? " (" + b.activeChunkKey + ")" : "") : "");
+                                + (b.pinnedJobId != null ? ", pinned to " + b.pinnedJobId : "")
+                                + (b.activeChunkKey != null ? ", " + b.activeJobId + " (" + b.activeChunkKey + ")"
+                                        : (b.idleReason != null && !b.idleReason.isBlank() ? ", idle: " + b.idleReason : ""));
                         ctx.getSource().sendSuccess(() -> Component.literal(line), false);
                     }
                     return snap.bots.size();
                 }))
+                .then(Commands.literal("queue").executes(ctx -> {
+                    FleetSnapshot snap = manager.snapshot();
+                    if (snap.jobs.isEmpty()) {
+                        ctx.getSource().sendSuccess(() -> Component.literal("[Fleet] The job queue is empty."), false);
+                        return 0;
+                    }
+                    for (JobSummary j : snap.jobs) {
+                        String line = "[Fleet] " + j.queueIndex + ". " + j.jobId + " '" + j.projectName + "' " + j.status
+                                + " " + j.doneChunks + "/" + j.totalChunks
+                                + (j.waitForPrevious ? " [waits for jobs above]" : "")
+                                + (j.waitingReason != null && !j.waitingReason.isBlank() ? " - " + j.waitingReason : "");
+                        ctx.getSource().sendSuccess(() -> Component.literal(line), false);
+                    }
+                    return snap.jobs.size();
+                }))
+                .then(Commands.literal("move")
+                        .then(Commands.argument("jobId", StringArgumentType.word())
+                                .then(Commands.argument("where", StringArgumentType.word())
+                                        .suggests((c, b) -> {
+                                            for (String w : List.of("up", "down", "top", "bottom")) b.suggest(w);
+                                            return b.buildFuture();
+                                        })
+                                        .executes(ctx -> {
+                                            String id = StringArgumentType.getString(ctx, "jobId");
+                                            String where = StringArgumentType.getString(ctx, "where");
+                                            boolean ok = manager.moveJob(id, where);
+                                            snapshotDirty = true;
+                                            ctx.getSource().sendSuccess(() -> Component.literal(ok
+                                                    ? "[Fleet] Moved " + id + " " + where + "."
+                                                    : "[Fleet] Unknown job or direction (up, down, top, bottom)."), false);
+                                            return ok ? 1 : 0;
+                                        }))))
+                .then(Commands.literal("pin")
+                        .then(Commands.argument("bot", StringArgumentType.word())
+                                .then(Commands.argument("jobId", StringArgumentType.word()).executes(ctx -> {
+                                    String botName = StringArgumentType.getString(ctx, "bot");
+                                    String id = StringArgumentType.getString(ctx, "jobId");
+                                    BotRecord rec = manager.findBot(botName);
+                                    boolean ok = rec != null && manager.reassignWorker(rec.uuid, id);
+                                    if (ok) {
+                                        sendWorkerStop(ctx.getSource().getServer(), rec.uuid, "",
+                                                "Pinned to " + id + " from the console");
+                                    }
+                                    snapshotDirty = true;
+                                    ctx.getSource().sendSuccess(() -> Component.literal(ok
+                                            ? "[Fleet] " + botName + " now works only on " + id + "."
+                                            : "[Fleet] Unknown bot, or the job is not active or paused."), false);
+                                    return ok ? 1 : 0;
+                                }))))
+                .then(Commands.literal("unpin")
+                        .then(Commands.argument("bot", StringArgumentType.word()).executes(ctx -> {
+                            String botName = StringArgumentType.getString(ctx, "bot");
+                            BotRecord rec = manager.findBot(botName);
+                            boolean ok = rec != null && manager.unpinWorker(rec.uuid);
+                            snapshotDirty = true;
+                            ctx.getSource().sendSuccess(() -> Component.literal(ok
+                                    ? "[Fleet] " + botName + " takes work from the queue again."
+                                    : "[Fleet] Unknown bot " + botName), false);
+                            return ok ? 1 : 0;
+                        })))
                 .then(Commands.literal("scale")
                         .then(Commands.argument("jobId", StringArgumentType.word())
                                 .then(Commands.argument("maxBots", IntegerArgumentType.integer(1, 256)).executes(ctx -> {

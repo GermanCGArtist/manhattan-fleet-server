@@ -20,9 +20,18 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 - **Camp beds first (0.2.5+):** a job's `bedPool` bed is assigned before the bot's own saved bed, so a bed left
   over from an old base no longer sends bots across the map to sleep. The saved bed is used only when the job has
   no free pool bed.
+- **An ordered queue (0.3.0+):** jobs run top first; the top job takes the bots it can use (up to `maxBots`, while
+  it has a free chunk for them) and the rest overflow to the next job. Jobs are reordered by drag and drop in
+  Manhattan 2.23.0+ or `/fleet move`, can wait for every job above them (`waitForPrevious`), and say why no bot
+  works on them. Bots no longer stick to the last job they worked on, and `maxDistance` defaults to 0 (any
+  distance; before it was a silent 500 blocks).
+- **Pinned bots (0.3.0+):** assigning or adding a bot to a job pins it there until the job ends or it is unpinned.
+  The pin ignores queue order, range, tags and `maxBots`, and survives deaths, reconnects and server restarts. Each
+  bot reports what it is doing, and the server says why an idle bot is idle.
 - **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel|retry <jobId>`,
   `/fleet scale <jobId> <maxBots>`, `/fleet add <jobId> <bot>`, `/fleet remove <jobId> <bot>`,
-  `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet reload`.
+  `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet queue`, `/fleet move <jobId> <up|down|top|bottom>`,
+  `/fleet pin <bot> <jobId>`, `/fleet unpin <bot>`, `/fleet reload`.
 
 ## Reliability (protocol v2, 0.2.0+)
 
