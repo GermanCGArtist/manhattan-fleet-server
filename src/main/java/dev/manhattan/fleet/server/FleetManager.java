@@ -34,7 +34,7 @@ public final class FleetManager {
 
     private final Map<String, FleetJob> jobs = new LinkedHashMap<>();
     private final Map<String, BotRecord> bots = new LinkedHashMap<>();
-    private final Map<String, Map<String, TaskMeta>> taskMetaCache = new HashMap<>();
+    private final Map<String, ProjectMeta> projectMetaCache = new HashMap<>();
     private final List<RecordingCoordinator.RecordingOrder> pendingRecordingOrders = new ArrayList<>();
     private int jobCounter = 1;
     private boolean dirty = false;
@@ -49,7 +49,13 @@ public final class FleetManager {
     /** Jobs submitted since the last save whose project still has to be written to disk. */
     private final List<FleetJob> unsavedProjects = new ArrayList<>();
 
+    private static final int DEFAULT_CHUNK_SIZE = 16;
+
     private record TaskMeta(String id, String kind, Boolean waitForPrevious) {}
+
+    private record ProjectMeta(int chunkSize, Map<String, TaskMeta> tasks) {}
+
+    private record EligibleTask(String taskId, boolean spatiallyGated, List<String> precedingTaskIds) {}
 
     private record OwnedRef(FleetJob job, ChunkEntry ce) {
         String key() {
@@ -1106,12 +1112,15 @@ public final class FleetManager {
     private String noFreeChunkReason(FleetJob job, long nowMs) {
         int held = 0;
         int cooling = 0;
+        int gated = 0;
         for (ChunkEntry ce : job.chunks.values()) {
             if (ce.state == ChunkState.CLAIMED || ce.state == ChunkState.DISCONNECTED_GRACE) held++;
             else if (ce.state == ChunkState.DEFERRED && nowMs < ce.nextRetryAtMs) cooling++;
+            else if (isFreeNow(ce, nowMs)) gated++;
         }
-        if (held > 0 && cooling > 0) return held + " chunk(s) taken, " + cooling + " waiting to be retried";
-        if (held > 0) return "every free chunk of this layer is taken (" + held + " in work)";
+        if (held > 0 && gated > 0) return "waiting on " + held + " chunk(s) in work (terrace/barrier limit)";
+        if (held > 0 && cooling > 0) return held + " chunk(s) in work, " + cooling + " waiting to be retried";
+        if (held > 0) return "only " + held + " chunk(s) left, all in work";
         if (cooling > 0) return cooling + " chunk(s) waiting to be retried after a failed try";
         return "no chunk left to hand out";
     }
@@ -1483,14 +1492,15 @@ public final class FleetManager {
     }
 
     public FleetSnapshot snapshot() {
+        long nowMs = clockMs.getAsLong();
+        refreshIdleReasons(nowMs);
         FleetSnapshot snap = new FleetSnapshot();
-        snap.serverTimeMs = clockMs.getAsLong();
+        snap.serverTimeMs = nowMs;
         snap.designatedSleeperUuid = sleepCoordinator.designatedSleeperUuid();
         snap.designatedSleeperName = sleepCoordinator.designatedSleeperName();
         snap.bots.addAll(bots.values());
 
         int queueIndex = 0;
-        long nowMs = clockMs.getAsLong();
         for (FleetJob job : orderedJobs()) {
             JobSummary js = new JobSummary();
             js.queueIndex = ++queueIndex;
@@ -1573,6 +1583,62 @@ public final class FleetManager {
         return snap;
     }
 
+    /** Recomputes idle reasons for online, unheld idle workers so the roster never shows stale counts. */
+    private void refreshIdleReasons(long nowMs) {
+        for (BotRecord bot : bots.values()) {
+            if (!bot.online || bot.held) continue;
+            if (bot.mode != ClientMode.WORKER && bot.mode != ClientMode.BOTH) continue;
+            if (bot.activeChunkKey != null || !"IDLE".equals(bot.phase)) continue;
+            bot.idleReason = computeIdleReason(bot, nowMs);
+        }
+    }
+
+    /** Read-only mirror of {@link #claimWork}'s idle diagnostics; returns "" when work is currently claimable. */
+    private String computeIdleReason(BotRecord bot, long nowMs) {
+        if (bot.pinnedJobId != null) {
+            FleetJob pinned = jobs.get(bot.pinnedJobId);
+            if (pinned != null && pinned.status != JobStatus.DONE && pinned.status != JobStatus.CANCELLED) {
+                if (pinned.status == JobStatus.PAUSED) return "pinned to " + pinned.jobId + ", which is paused";
+                if (pinned.projectJson == null) return "pinned to " + pinned.jobId + ", whose project file is missing on the server";
+                if (!pinned.dimension.equals(bot.dimension)) {
+                    return "pinned to " + pinned.jobId + " in " + shortDim(pinned.dimension) + "; the bot is in "
+                            + shortDim(bot.dimension);
+                }
+                if (pickChunkForBot(bot, pinned, nowMs, true) != null) return "";
+                return "pinned to " + pinned.jobId + ": " + noFreeChunkReason(pinned, nowMs);
+            }
+        }
+        List<String> skipped = new ArrayList<>();
+        for (FleetJob job : orderedJobs()) {
+            if (job.status != JobStatus.ACTIVE) continue;
+            if (job.projectJson == null) {
+                skipped.add(job.jobId + ": project file missing");
+                continue;
+            }
+            if (!job.dimension.equals(bot.dimension)) continue;
+            if (job.waitForPrevious) {
+                FleetJob before = unfinishedBefore(job);
+                if (before != null) {
+                    skipped.add(job.jobId + ": waits for " + before.jobId);
+                    continue;
+                }
+            }
+            if (!isBotAllowedOnJob(bot, job)) {
+                skipped.add(job.jobId + ": " + notAllowedReason(job));
+                continue;
+            }
+            if (job.assignment.mode != AssignmentMode.EXPLICIT && ownersOf(job, bot.uuid) >= job.assignment.maxBots) {
+                skipped.add(job.jobId + ": full (" + job.assignment.maxBots + " bots)");
+                continue;
+            }
+            if (pickChunkForBot(bot, job, nowMs, false) != null) return "";
+            skipped.add(job.jobId + ": " + noChunkForBotReason(bot, job, nowMs));
+        }
+        return skipped.isEmpty() ? "no active job in " + shortDim(bot.dimension)
+                : String.join("; ", skipped.subList(0, Math.min(4, skipped.size())))
+                + (skipped.size() > 4 ? "; +" + (skipped.size() - 4) + " more" : "");
+    }
+
     /** Why an active job with work left has no bot on it. */
     private String waitingReason(FleetJob job, long nowMs) {
         if (job.projectJson == null) return "the project file is missing on the server: resubmit the project";
@@ -1624,20 +1690,27 @@ public final class FleetManager {
     }
 
     private ChunkEntry pickChunkForBot(BotRecord bot, FleetJob job, long nowMs, boolean anyDistance) {
-        List<String> eligibleTasks = eligibleTaskIds(job);
-        for (String taskId : eligibleTasks) {
-            ChunkEntry picked = pickChunkInTask(bot, job, taskId, nowMs, anyDistance);
+        ProjectMeta meta = projectMetaFor(job);
+        List<EligibleTask> eligible = eligibleTasks(job, meta);
+        for (EligibleTask task : eligible) {
+            ChunkEntry picked = pickChunkInTask(bot, job, task, meta.chunkSize(), nowMs, anyDistance);
             if (picked != null) return picked;
         }
         return null;
     }
 
     /**
-     * Returns ordered unfinished taskIds eligible for leasing right now:
-     * always includes the earliest unfinished task, plus subsequent unfinished tasks until a barrier is hit
-     * ({@code waitForPrevious == true}, or {@code waitForPrevious == null} when {@code kind} changes).
+     * Returns ordered unfinished tasks eligible for leasing right now:
+     * <ul>
+     *   <li>The earliest unfinished task is always eligible without spatial gating.</li>
+     *   <li>An explicit {@code waitForPrevious == true} stops scanning (strict whole-task barrier).</li>
+     *   <li>An implicit kind change ({@code waitForPrevious == null} and {@code kind} differs) crosses into
+     *       spatial spillover mode: chunks of that task are eligible once no unfinished chunk in any earlier
+     *       task before the barrier lies within their XZ footprint + 1-chunk safety margin.</li>
+     *   <li>Same-kind tasks or explicit {@code waitForPrevious == false} inherit the current spatial gate.</li>
+     * </ul>
      */
-    private List<String> eligibleTaskIds(FleetJob job) {
+    private List<EligibleTask> eligibleTasks(FleetJob job, ProjectMeta meta) {
         List<String> unfinished = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (ChunkEntry ce : job.chunks.values()) {
@@ -1648,15 +1721,19 @@ public final class FleetManager {
         }
         if (unfinished.isEmpty()) return List.of();
 
-        List<String> eligible = new ArrayList<>();
+        List<EligibleTask> eligible = new ArrayList<>();
         String firstId = unfinished.get(0);
-        eligible.add(firstId);
+        eligible.add(new EligibleTask(firstId, false, List.of()));
         if (unfinished.size() == 1) return eligible;
 
-        Map<String, TaskMeta> metaById = taskMetaFor(job);
+        Map<String, TaskMeta> metaById = meta.tasks();
         if (metaById.isEmpty()) return eligible;
         TaskMeta firstMeta = metaById.get(firstId);
         String activeKind = firstMeta != null ? firstMeta.kind() : null;
+
+        List<String> seenSoFar = new ArrayList<>();
+        seenSoFar.add(firstId);
+        List<String> barrierTasks = List.of();
 
         for (int i = 1; i < unfinished.size(); i++) {
             String tid = unfinished.get(i);
@@ -1665,22 +1742,31 @@ public final class FleetManager {
             if (Boolean.TRUE.equals(m.waitForPrevious())) break;
             if (m.waitForPrevious() == null) {
                 if (activeKind == null || m.kind() == null || !activeKind.equalsIgnoreCase(m.kind())) {
-                    break;
+                    barrierTasks = List.copyOf(seenSoFar);
+                    activeKind = m.kind();
                 }
             }
-            eligible.add(tid);
+            eligible.add(new EligibleTask(tid, !barrierTasks.isEmpty(), barrierTasks));
+            seenSoFar.add(tid);
         }
         return eligible;
     }
 
-    private Map<String, TaskMeta> taskMetaFor(FleetJob job) {
-        if (job == null || job.projectJson == null || job.projectJson.isBlank()) return Map.of();
+    private ProjectMeta projectMetaFor(FleetJob job) {
+        if (job == null || job.projectJson == null || job.projectJson.isBlank()) {
+            return new ProjectMeta(DEFAULT_CHUNK_SIZE, Map.of());
+        }
         String cacheKey = (job.projectHash != null && !job.projectHash.isBlank()) ? job.projectHash : job.jobId;
-        Map<String, TaskMeta> cached = taskMetaCache.get(cacheKey);
+        ProjectMeta cached = projectMetaCache.get(cacheKey);
         if (cached != null) return cached;
+        int chunkSize = DEFAULT_CHUNK_SIZE;
         Map<String, TaskMeta> parsed = new LinkedHashMap<>();
         try {
             JsonObject root = JsonParser.parseString(job.projectJson).getAsJsonObject();
+            if (root.has("chunkSize") && !root.get("chunkSize").isJsonNull()) {
+                int cs = root.get("chunkSize").getAsInt();
+                if (cs > 0) chunkSize = cs;
+            }
             if (root.has("tasks") && root.get("tasks").isJsonArray()) {
                 JsonArray arr = root.getAsJsonArray("tasks");
                 for (JsonElement el : arr) {
@@ -1700,33 +1786,64 @@ public final class FleetManager {
             // not a Manhattan project (tests submit "{}"): no task metadata, the first unfinished task runs alone
             parsed.clear();
         }
-        taskMetaCache.put(cacheKey, parsed);
-        return parsed;
+        ProjectMeta meta = new ProjectMeta(chunkSize, parsed);
+        projectMetaCache.put(cacheKey, meta);
+        return meta;
     }
 
-    private ChunkEntry pickChunkInTask(BotRecord bot, FleetJob job, String activeTaskId, long nowMs,
-                                       boolean anyDistance) {
+    private ChunkEntry pickChunkInTask(BotRecord bot, FleetJob job, EligibleTask task, int chunkSize,
+                                       long nowMs, boolean anyDistance) {
+        String activeTaskId = task.taskId();
         int maxDist = !anyDistance && job.assignment.mode == AssignmentMode.AUTO_POOL ? job.assignment.maxDistance : 0;
         double maxDistSq = maxDist > 0 ? (double) maxDist * maxDist : Double.MAX_VALUE;
 
-        // Global top-down Y-band gating with 1-layer lookahead:
-        //    Clear the highest unfinished Y-band (topBandY) across the entire task first.
-        //    If no claimable chunks remain on topBandY (e.g. peers hold the last chunk(s)), allow an idle
-        //    bot to start at most 1 layer down (nextBandY) on columns whose topBandY chunk is already finished.
-        Integer topBandY = null;
-        Integer nextBandY = null;
-        Map<String, Integer> highestUnfinishedByCol = new HashMap<>();
+        // Spatial spillover gate: collect unfinished chunks from earlier barrier tasks.
+        List<ChunkEntry> blockingChunks = List.of();
+        int spatialMargin = (int) Math.ceil(chunkSize * 1.5);
+        if (task.spatiallyGated() && !task.precedingTaskIds().isEmpty()) {
+            Set<String> prevSet = new HashSet<>(task.precedingTaskIds());
+            List<ChunkEntry> blockers = new ArrayList<>();
+            for (ChunkEntry ce : job.chunks.values()) {
+                if (ce.state == ChunkState.DONE || ce.state == ChunkState.FAILED) continue;
+                if (prevSet.contains(taskIdOf(ce.chunkKey))) blockers.add(ce);
+            }
+            blockingChunks = blockers;
+        }
+
+        // Collect all distinct Y-bands of this task (including DONE/FAILED) so band ranks stay geometrically stable.
+        TreeSet<Integer> allBandsDesc = new TreeSet<>(Comparator.reverseOrder());
+        for (ChunkEntry ce : job.chunks.values()) {
+            if (!activeTaskId.equals(taskIdOf(ce.chunkKey))) continue;
+            Integer y = parseBandY(ce.chunkKey);
+            if (y != null) allBandsDesc.add(y);
+        }
+        Map<Integer, Integer> bandRank = new HashMap<>();
+        int rankIdx = 0;
+        for (Integer y : allBandsDesc) {
+            bandRank.put(y, rankIdx++);
+        }
+
+        // Hybrid terraced Y-band gating:
+        //   - Rank 0 is the highest Y-band; topBandRank is the smallest rank with any unfinished chunk.
+        //   - On topBandRank, all free chunks are eligible first (strict top-down preference).
+        //   - Below topBandRank, a chunk at (col, rank) is eligible when:
+        //       1. All bands above it in the same column are DONE/FAILED (rank == topUnfinishedRankByCol[col]),
+        //       2. Every unfinished 8-neighbor column in world XZ is at most 1 band higher (rank <= otherRank + 1),
+        //       3. If config.maxLookaheadBands > 0, rank - topBandRank <= config.maxLookaheadBands.
+        Integer topBandRank = null;
+        Map<String, Integer> topUnfinishedRankByCol = new HashMap<>();
+        Map<String, int[]> colCenters = new HashMap<>();
         for (ChunkEntry ce : job.chunks.values()) {
             if (ce.state == ChunkState.DONE || ce.state == ChunkState.FAILED) continue;
             if (!activeTaskId.equals(taskIdOf(ce.chunkKey))) continue;
             Integer y = parseBandY(ce.chunkKey);
             if (y != null) {
-                highestUnfinishedByCol.merge(columnKeyOf(ce.chunkKey), y, Math::max);
-                if (topBandY == null || y > topBandY) {
-                    if (topBandY != null) nextBandY = topBandY;
-                    topBandY = y;
-                } else if (y < topBandY && (nextBandY == null || y > nextBandY)) {
-                    nextBandY = y;
+                int r = bandRank.get(y);
+                String col = columnKeyOf(ce.chunkKey);
+                topUnfinishedRankByCol.merge(col, r, Math::min);
+                colCenters.putIfAbsent(col, new int[]{ce.centerX, ce.centerZ});
+                if (topBandRank == null || r < topBandRank) {
+                    topBandRank = r;
                 }
             }
         }
@@ -1735,62 +1852,129 @@ public final class FleetManager {
         List<ChunkEntry> availablePending = new ArrayList<>();
         List<ChunkEntry> availableDeferred = new ArrayList<>();
         List<ChunkEntry> gracePreemptable = new ArrayList<>();
-        List<ChunkEntry> lookaheadPending = new ArrayList<>();
-        List<ChunkEntry> lookaheadDeferred = new ArrayList<>();
+        Map<Integer, List<ChunkEntry>> lookaheadPendingByRank = new TreeMap<>();
+        Map<Integer, List<ChunkEntry>> lookaheadDeferredByRank = new TreeMap<>();
+        Map<Integer, List<ChunkEntry>> lookaheadGraceByRank = new TreeMap<>();
 
         for (ChunkEntry ce : job.chunks.values()) {
             if (!activeTaskId.equals(taskIdOf(ce.chunkKey))) continue;
             if (ce.state == ChunkState.CLAIMED && !bot.uuid.equals(ce.ownerUuid)) {
                 activeOthers.add(ce);
-            } else if (ce.state == ChunkState.PENDING) {
-                if (distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ) > maxDistSq) continue;
-                if (isTopUnfinishedBand(ce.chunkKey, topBandY)) {
-                    availablePending.add(ce);
-                } else if (isEligibleLookaheadBand(ce.chunkKey, nextBandY, highestUnfinishedByCol)) {
-                    lookaheadPending.add(ce);
-                }
-            } else if (ce.state == ChunkState.DEFERRED) {
-                if (ce.tries >= config.maxChunkRetries || nowMs < ce.nextRetryAtMs) continue;
-                if (distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ) > maxDistSq) continue;
-                if (isTopUnfinishedBand(ce.chunkKey, topBandY)) {
-                    availableDeferred.add(ce);
-                } else if (isEligibleLookaheadBand(ce.chunkKey, nextBandY, highestUnfinishedByCol)) {
-                    lookaheadDeferred.add(ce);
-                }
-            } else if (ce.state == ChunkState.DISCONNECTED_GRACE && !bot.uuid.equals(ce.ownerUuid)) {
-                if (!isTopUnfinishedBand(ce.chunkKey, topBandY)) continue;
-                if (distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ) <= maxDistSq) {
-                    gracePreemptable.add(ce);
+                continue;
+            }
+            if (ce.state == ChunkState.DONE || ce.state == ChunkState.FAILED) continue;
+            if (ce.state == ChunkState.CLAIMED) continue; // owned by this bot
+            if (ce.state == ChunkState.DEFERRED && (ce.tries >= config.maxChunkRetries || nowMs < ce.nextRetryAtMs)) {
+                continue;
+            }
+            if (ce.state == ChunkState.DISCONNECTED_GRACE && bot.uuid.equals(ce.ownerUuid)) continue;
+            if (distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ) > maxDistSq) continue;
+            if (!blockingChunks.isEmpty() && isSpatiallyBlocked(ce, blockingChunks, spatialMargin)) continue;
+
+            Integer y = parseBandY(ce.chunkKey);
+            Integer rank = y != null ? bandRank.get(y) : null;
+            boolean onTopBand = topBandRank == null || rank == null || rank.equals(topBandRank);
+
+            if (onTopBand) {
+                if (ce.state == ChunkState.PENDING) availablePending.add(ce);
+                else if (ce.state == ChunkState.DEFERRED) availableDeferred.add(ce);
+                else if (ce.state == ChunkState.DISCONNECTED_GRACE) gracePreemptable.add(ce);
+            } else if (isEligibleTerracedLookahead(ce, rank, topBandRank, topUnfinishedRankByCol, colCenters, chunkSize)) {
+                if (ce.state == ChunkState.PENDING) {
+                    lookaheadPendingByRank.computeIfAbsent(rank, k -> new ArrayList<>()).add(ce);
+                } else if (ce.state == ChunkState.DEFERRED) {
+                    lookaheadDeferredByRank.computeIfAbsent(rank, k -> new ArrayList<>()).add(ce);
+                } else if (ce.state == ChunkState.DISCONNECTED_GRACE) {
+                    lookaheadGraceByRank.computeIfAbsent(rank, k -> new ArrayList<>()).add(ce);
                 }
             }
         }
 
         int buffer = config.spatialBufferChunks;
 
-        // Pass 1 & 2: Fresh PENDING chunks on topBandY always take priority.
+        // Pass 1 & 2: Fresh PENDING chunks on topBandRank always take priority.
         ChunkEntry picked = pickNearest(bot, availablePending, activeOthers, buffer);
         if (picked != null) return picked;
 
-        // Pass 3 & 4: Retry DEFERRED chunks on topBandY.
+        // Pass 3 & 4: Retry DEFERRED chunks on topBandRank.
         picked = pickNearest(bot, availableDeferred, activeOthers, buffer);
         if (picked != null) return picked;
 
-        // Pass 5: Preempt a DISCONNECTED_GRACE chunk on topBandY before looking ahead.
-        ChunkEntry bestGrace = null;
-        double bestGraceDist = Double.MAX_VALUE;
-        for (ChunkEntry ce : gracePreemptable) {
-            double d = distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ);
-            if (d < bestGraceDist) {
-                bestGraceDist = d;
-                bestGrace = ce;
-            }
-        }
+        // Pass 5: Preempt a DISCONNECTED_GRACE chunk on topBandRank before looking ahead.
+        ChunkEntry bestGrace = pickNearestSimple(bot, gracePreemptable);
         if (bestGrace != null) return bestGrace;
 
-        // Pass 6 & 7: 1-layer lookahead on nextBandY when topBandY has no claimable chunks left.
-        picked = pickNearest(bot, lookaheadPending, activeOthers, buffer);
-        if (picked != null) return picked;
-        return pickNearest(bot, lookaheadDeferred, activeOthers, buffer);
+        // Pass 6+: Terraced lookahead, strictly highest available band first (ascending rank).
+        TreeSet<Integer> lookaheadRanks = new TreeSet<>();
+        lookaheadRanks.addAll(lookaheadPendingByRank.keySet());
+        lookaheadRanks.addAll(lookaheadDeferredByRank.keySet());
+        lookaheadRanks.addAll(lookaheadGraceByRank.keySet());
+        for (Integer rank : lookaheadRanks) {
+            List<ChunkEntry> pend = lookaheadPendingByRank.get(rank);
+            if (pend != null) {
+                picked = pickNearest(bot, pend, activeOthers, buffer);
+                if (picked != null) return picked;
+            }
+            List<ChunkEntry> def = lookaheadDeferredByRank.get(rank);
+            if (def != null) {
+                picked = pickNearest(bot, def, activeOthers, buffer);
+                if (picked != null) return picked;
+            }
+            List<ChunkEntry> grace = lookaheadGraceByRank.get(rank);
+            if (grace != null) {
+                picked = pickNearestSimple(bot, grace);
+                if (picked != null) return picked;
+            }
+        }
+        return null;
+    }
+
+    private static ChunkEntry pickNearestSimple(BotRecord bot, List<ChunkEntry> candidates) {
+        ChunkEntry best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (ChunkEntry ce : candidates) {
+            double d = distSq2D(bot.x, bot.z, ce.centerX, ce.centerZ);
+            if (d < bestDist) {
+                bestDist = d;
+                best = ce;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isSpatiallyBlocked(ChunkEntry candidate, List<ChunkEntry> blockingChunks, int margin) {
+        for (ChunkEntry b : blockingChunks) {
+            if (Math.abs(candidate.centerX - b.centerX) <= margin
+                    && Math.abs(candidate.centerZ - b.centerZ) <= margin) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isEligibleTerracedLookahead(ChunkEntry ce, int rank, int topBandRank,
+                                                Map<String, Integer> topUnfinishedRankByCol,
+                                                Map<String, int[]> colCenters, int chunkSize) {
+        if (config.maxLookaheadBands > 0 && rank - topBandRank > config.maxLookaheadBands) {
+            return false;
+        }
+        String col = columnKeyOf(ce.chunkKey);
+        Integer colTopRank = topUnfinishedRankByCol.get(col);
+        if (colTopRank != null && rank != colTopRank) {
+            return false;
+        }
+        int neighborDist = chunkSize + 1;
+        for (Map.Entry<String, Integer> e : topUnfinishedRankByCol.entrySet()) {
+            if (e.getKey().equals(col)) continue;
+            int[] nc = colCenters.get(e.getKey());
+            if (nc == null) continue;
+            if (Math.abs(ce.centerX - nc[0]) <= neighborDist && Math.abs(ce.centerZ - nc[1]) <= neighborDist) {
+                if (rank > e.getValue() + 1) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static ChunkEntry pickNearest(BotRecord bot, List<ChunkEntry> candidates,
@@ -1941,21 +2125,6 @@ public final class FleetManager {
         if (c1 < 0) return chunkKey;
         int c2 = coords.indexOf(',', c1 + 1);
         return c2 < 0 ? chunkKey : prefix + coords.substring(0, c2);
-    }
-
-    private static boolean isTopUnfinishedBand(String chunkKey, Integer highestUnfinishedY) {
-        if (highestUnfinishedY == null) return true;
-        Integer y = parseBandY(chunkKey);
-        return y == null || y >= highestUnfinishedY;
-    }
-
-    private static boolean isEligibleLookaheadBand(String chunkKey, Integer nextBandY,
-                                                   Map<String, Integer> highestUnfinishedByCol) {
-        if (nextBandY == null) return false;
-        Integer y = parseBandY(chunkKey);
-        if (y == null || !y.equals(nextBandY)) return false;
-        Integer colTop = highestUnfinishedByCol.get(columnKeyOf(chunkKey));
-        return colTop == null || y >= colTop;
     }
 
     private static boolean isWithinSpatialBuffer(ChunkEntry candidate, List<ChunkEntry> activeOthers, int buffer) {

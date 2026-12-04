@@ -23,6 +23,11 @@ public final class FleetConfig {
     public int leaseTtlSeconds = 30;
     public int rejoinGraceSeconds = 60;
     public int spatialBufferChunks = 1;
+    /**
+     * Maximum Y-bands below the highest unfinished band that terraced lookahead may descend
+     * (0 = unlimited, bounded only by the 1-band-per-neighbor terrace rule; 1 = legacy 1-layer cap).
+     */
+    public int maxLookaheadBands = 0;
     public int chestLockTtlSeconds = 30;
     public int sleepTimeoutSeconds = 60;
     public int maxChunkRetries = 3;
@@ -36,6 +41,7 @@ public final class FleetConfig {
         if (leaseTtlSeconds < 5) leaseTtlSeconds = 30;
         if (rejoinGraceSeconds < 0) rejoinGraceSeconds = 60;
         if (spatialBufferChunks < 0) spatialBufferChunks = 0;
+        if (maxLookaheadBands < 0) maxLookaheadBands = 0;
         if (chestLockTtlSeconds < 5) chestLockTtlSeconds = 30;
         if (sleepTimeoutSeconds < 15) sleepTimeoutSeconds = 60;
         if (maxChunkRetries < 1) maxChunkRetries = 3;

@@ -27,7 +27,9 @@ public final class FleetServerTest {
         testTaskOrderAndTopDownYBandGating();
         testDeferredPriorityCooldownAndMaxRetries();
         testOneLayerLookaheadWhenTopBandClaimed();
+        testTerracedLookaheadAndDepthCap();
         testPhaseSpilloverAndExplicitBarriers();
+        testIdleReasonAccuracyAndRefresh();
         testWorkerStopHoldReassignAndJobCancel();
         testDynamicScalingPoolJob();
         testDynamicScalingExplicitJob();
@@ -422,7 +424,9 @@ public final class FleetServerTest {
 
     private static void testOneLayerLookaheadWhenTopBandClaimed() {
         AtomicLong clock = new AtomicLong(9_000_000L);
-        FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
+        FleetConfig cfg = new FleetConfig();
+        cfg.maxLookaheadBands = 1; // legacy 1-layer cap
+        FleetManager fm = new FleetManager(cfg, clock::get);
         fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
         fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 64, 64, 0);
 
@@ -455,10 +459,102 @@ public final class FleetServerTest {
         assertTrue(!b1Next.idle && "clear/0,0,48".equals(b1Next.chunkKey),
                 "Bot1 should look ahead 1 layer to clear/0,0,48, got " + b1Next.chunkKey);
 
-        // If Bot1 finishes col A y=48 while Bot2 is STILL on col B y=64, Bot1 must NOT drop 2 layers to y=32!
+        // With maxLookaheadBands=1, Bot1 must NOT drop 2 layers to y=32 while y=64 is still unfinished.
         fm.reportChunk("u1", job.jobId, b1Next.chunkKey, ChunkState.DONE, "");
         WorkGrant b1Wait = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, b1.projectHash);
-        assertTrue(b1Wait.idle, "Bot1 must not drop 2 layers ahead (y=32) while y=64 is still unfinished");
+        assertTrue(b1Wait.idle, "maxLookaheadBands=1 must block dropping 2 layers ahead (y=32) while y=64 is unfinished");
+        passed++;
+    }
+
+    private static void testTerracedLookaheadAndDepthCap() {
+        AtomicLong clock = new AtomicLong(9_500_000L);
+        FleetConfig cfg = new FleetConfig();
+        cfg.spatialBufferChunks = 0; // test pure terrace rules without spatial buffer interference
+        FleetManager fm = new FleetManager(cfg, clock::get);
+        fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
+        fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 48, 64, 0);
+
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 2;
+        p.maxDistance = 0;
+
+        // 4 adjacent columns (x=0, 16, 32, 48) + 1 diagonal neighbor (16, 16) + 1 distant cluster (200, 0 with cx=0,cz=0)
+        // across 4 Y-bands (64=rank0, 56=rank1, 48=rank2, 40=rank3).
+        List<ChunkSpec> chunks = List.of(
+                new ChunkSpec("clear/0,0,64", 0, 0, 0, 0),
+                new ChunkSpec("clear/0,0,56", 0, 0, 0, 0),
+                new ChunkSpec("clear/16,0,64", 1, 0, 16, 0),
+                new ChunkSpec("clear/16,0,56", 1, 0, 16, 0),
+                new ChunkSpec("clear/16,0,48", 1, 0, 16, 0),
+                new ChunkSpec("clear/16,16,64", 1, 1, 16, 16),
+                new ChunkSpec("clear/16,16,56", 1, 1, 16, 16),
+                new ChunkSpec("clear/16,16,48", 1, 1, 16, 16),
+                new ChunkSpec("clear/32,0,64", 2, 0, 32, 0),
+                new ChunkSpec("clear/32,0,56", 2, 0, 32, 0),
+                new ChunkSpec("clear/32,0,48", 2, 0, 32, 0),
+                new ChunkSpec("clear/48,0,64", 3, 0, 48, 0),
+                new ChunkSpec("clear/48,0,56", 3, 0, 48, 0),
+                new ChunkSpec("clear/48,0,48", 3, 0, 48, 0),
+                new ChunkSpec("clear/48,0,40", 3, 0, 48, 0),
+                // Separate cluster far away with reset grid coords (cx=0, cz=0)
+                new ChunkSpec("clear/200,0,64", 0, 0, 200, 0),
+                new ChunkSpec("clear/200,0,56", 0, 0, 200, 0),
+                new ChunkSpec("clear/200,0,48", 0, 0, 200, 0)
+        );
+        FleetJob job = fm.submitJob("p1", "Terrace", "{\"chunkSize\":16}", "minecraft:overworld",
+                p, chunks, List.of(), "Admin");
+
+        // Bot1 holds (0,0,64) indefinitely (simulating a slow/sleeping worker on topBandRank=0).
+        WorkGrant hold = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
+        assertTrue("clear/0,0,64".equals(hold.chunkKey), "Bot1 holds 0,0,64");
+
+        // Finish all other top-band (y=64) chunks with Bot2.
+        for (int i = 0; i < 5; i++) {
+            WorkGrant g = fm.claimWork("u2", "minecraft:overworld", 48, 64, 0, hold.projectHash);
+            assertTrue(!g.idle && g.chunkKey.endsWith(",64"), "Top band clears first, got " + g.chunkKey);
+            fm.reportChunk("u2", job.jobId, g.chunkKey, ChunkState.DONE, "");
+        }
+
+        // Now only (0,0,64) remains on rank 0. Finish all 5 rank-1 (y=56) chunks on other columns.
+        for (int i = 0; i < 5; i++) {
+            WorkGrant g = fm.claimWork("u2", "minecraft:overworld", 48, 64, 0, hold.projectHash);
+            assertTrue(!g.idle && g.chunkKey.endsWith(",56"), "Rank 1 clears next, got " + g.chunkKey);
+            fm.reportChunk("u2", job.jobId, g.chunkKey, ChunkState.DONE, "");
+        }
+
+        // Rank 2 (y=48):
+        // - (16,0,48) is orthogonal neighbor of (0,0) at rank 0 -> BLOCKED (2 > 0 + 1).
+        // - (16,16,48) is diagonal 8-neighbor of (0,0) at rank 0 -> BLOCKED (2 > 0 + 1).
+        // - (32,0,48) has neighbor (16,0) at rank 2 (its y=56 is DONE!) -> ALLOWED!
+        // - (48,0,48) -> ALLOWED!
+        // - (200,0,48) is in a distant cluster (even though cx=0,cz=0) -> ALLOWED!
+        for (int i = 0; i < 3; i++) {
+            WorkGrant g = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, hold.projectHash);
+            assertTrue(!g.idle && g.chunkKey.endsWith(",48"), "Terraced rank 2 unlocks on safe cols, got " + g.chunkKey);
+            assertTrue(!g.chunkKey.equals("clear/16,0,48") && !g.chunkKey.equals("clear/16,16,48"),
+                    "8-neighbors of held rank-0 chunk must stay blocked at rank 2, got " + g.chunkKey);
+            fm.reportChunk("u2", job.jobId, g.chunkKey, ChunkState.DONE, "");
+        }
+
+        // With default maxLookaheadBands=0 (unlimited terrace), rank 3 (48,0,40) now unlocks because (32,0) is done!
+        // First test that setting maxLookaheadBands=2 caps it:
+        FleetConfig capped = new FleetConfig();
+        capped.spatialBufferChunks = 0;
+        capped.maxLookaheadBands = 2;
+        fm.updateConfig(capped);
+        WorkGrant cappedWait = fm.claimWork("u2", "minecraft:overworld", 48, 64, 0, hold.projectHash);
+        assertTrue(cappedWait.idle, "maxLookaheadBands=2 must cap rank 3 (48,0,40) while rank 0 is held");
+
+        // Restore unlimited terrace (0): (48,0,40) immediately unlocks!
+        fm.updateConfig(cfg);
+        WorkGrant rank3 = fm.claimWork("u2", "minecraft:overworld", 48, 64, 0, hold.projectHash);
+        assertTrue(!rank3.idle && "clear/48,0,40".equals(rank3.chunkKey),
+                "Unlimited terrace unlocks rank 3 (48,0,40), got " + rank3.chunkKey);
+        fm.reportChunk("u2", job.jobId, rank3.chunkKey, ChunkState.DONE, "");
+
+        // Now only (16,0,48), (16,16,48) (blocked by terrace) and (0,0,56) (blocked by same-col) remain -> Bot2 idles.
+        WorkGrant blocked = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, hold.projectHash);
+        assertTrue(blocked.idle, "Remaining chunks next to held (0,0,64) must stay terrace-blocked");
         passed++;
     }
 
@@ -466,14 +562,14 @@ public final class FleetServerTest {
         AtomicLong clock = new AtomicLong(10_000_000L);
         FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
         fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
-        fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 64, 64, 0);
+        fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 16, 64, 0);
 
         AssignmentPolicy p = new AssignmentPolicy();
         p.maxBots = 2;
         p.maxDistance = 0;
 
         String projJson = """
-                {"tasks":[
+                {"chunkSize":16,"tasks":[
                   {"id":"fill_1","kind":"FILL_WATER"},
                   {"id":"clear_1","kind":"CLEAR_AREA"},
                   {"id":"clear_2","kind":"CLEAR_AREA"},
@@ -481,34 +577,88 @@ public final class FleetServerTest {
                 ]}""";
         List<ChunkSpec> chunks = List.of(
                 new ChunkSpec("fill_1/0,0", 0, 0, 0, 0),
-                new ChunkSpec("clear_1/0,0,64", 0, 0, 0, 0),
-                new ChunkSpec("clear_2/64,0,64", 2, 0, 64, 0),
-                new ChunkSpec("clear_3/128,0,64", 4, 0, 128, 0)
+                new ChunkSpec("clear_1/0,0,64", 0, 0, 0, 0),     // overlaps fill_1 -> blocked
+                new ChunkSpec("clear_1/16,0,64", 1, 0, 16, 0),   // within 1-chunk margin of fill_1 -> blocked
+                new ChunkSpec("clear_2/64,0,64", 4, 0, 64, 0),   // far from fill_1 -> spills over spatially!
+                new ChunkSpec("clear_3/128,0,64", 8, 0, 128, 0)  // explicit waitForPrevious=true -> strictly blocked
         );
         FleetJob job = fm.submitJob("p1", "Barriers", projJson, "minecraft:overworld", p, chunks, List.of(), "Admin");
 
-        // Bot1 claims fill_1. Bot2 must NOT spill over into clear_1 (phase change FILL_WATER -> CLEAR_AREA).
+        // Bot1 claims fill_1. Bot2 is right next to clear_1/16,0,64, which is within the 1-chunk safety margin of
+        // fill_1/0,0 (blocked), so Bot2 spills over to distant clear_2/64,0,64 instead!
         WorkGrant g1 = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
         assertTrue("fill_1/0,0".equals(g1.chunkKey), "Bot1 claims fill_1");
-        WorkGrant g2Blocked = fm.claimWork("u2", "minecraft:overworld", 64, 64, 0, null);
-        assertTrue(g2Blocked.idle, "Auto phase barrier must block CLEAR_AREA while FILL_WATER is unfinished");
+        WorkGrant g2Spill = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, null);
+        assertTrue(!g2Spill.idle && "clear_2/64,0,64".equals(g2Spill.chunkKey),
+                "Spatial spillover should skip overlapping/adjacent clear_1 and lease distant clear_2, got " + g2Spill.chunkKey);
 
-        // Once fill_1 is DONE, Bot1 takes clear_1 and Bot2 automatically spills over to clear_2 (same kind)!
+        // Bot2 finishes clear_2 while Bot1 still holds fill_1:
+        // - clear_1/0,0,64 and clear_1/16,0,64 are still within 1-chunk margin of fill_1 -> blocked!
+        // - clear_3 has explicit waitForPrevious=true -> strictly blocked even at x=128!
+        fm.reportChunk("u2", job.jobId, g2Spill.chunkKey, ChunkState.DONE, "");
+        WorkGrant g2Blocked = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, g2Spill.projectHash);
+        assertTrue(g2Blocked.idle,
+                "Overlapping/margin chunks and explicit waitForPrevious=true must remain blocked while fill_1 is unfinished");
+
+        // Once fill_1 is DONE, clear_1 chunks unlock, while clear_3 STILL waits for clear_1 to finish!
         fm.reportChunk("u1", job.jobId, g1.chunkKey, ChunkState.DONE, "");
-        WorkGrant c1 = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, g1.projectHash);
-        WorkGrant c2 = fm.claimWork("u2", "minecraft:overworld", 64, 64, 0, null);
-        assertTrue("clear_1/0,0,64".equals(c1.chunkKey), "Bot1 takes clear_1");
-        assertTrue("clear_2/64,0,64".equals(c2.chunkKey), "Bot2 spills over to same-kind clear_2");
+        WorkGrant c1a = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, g1.projectHash);
+        WorkGrant c1b = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, g2Spill.projectHash);
+        assertTrue(c1a.chunkKey.startsWith("clear_1/") && c1b.chunkKey.startsWith("clear_1/"),
+                "Both clear_1 chunks unlock once fill_1 finishes");
+        fm.reportChunk("u2", job.jobId, c1b.chunkKey, ChunkState.DONE, "");
 
-        // Bot2 finishes clear_2 while Bot1 still holds clear_1: clear_3 has waitForPrevious=true -> must block!
-        fm.reportChunk("u2", job.jobId, c2.chunkKey, ChunkState.DONE, "");
-        WorkGrant c3Blocked = fm.claimWork("u2", "minecraft:overworld", 128, 64, 0, c2.projectHash);
-        assertTrue(c3Blocked.idle, "Explicit barrier (waitForPrevious=true) must block clear_3 until clear_1 finishes");
+        WorkGrant c3Blocked = fm.claimWork("u2", "minecraft:overworld", 128, 64, 0, g2Spill.projectHash);
+        assertTrue(c3Blocked.idle, "Explicit barrier (waitForPrevious=true) must block clear_3 until all of clear_1 finishes");
 
-        // Once clear_1 finishes, clear_3 unlocks!
-        fm.reportChunk("u1", job.jobId, c1.chunkKey, ChunkState.DONE, "");
-        WorkGrant c3 = fm.claimWork("u2", "minecraft:overworld", 128, 64, 0, c2.projectHash);
+        // Once the last clear_1 chunk finishes, clear_3 unlocks!
+        fm.reportChunk("u1", job.jobId, c1a.chunkKey, ChunkState.DONE, "");
+        WorkGrant c3 = fm.claimWork("u2", "minecraft:overworld", 128, 64, 0, g2Spill.projectHash);
         assertTrue("clear_3/128,0,64".equals(c3.chunkKey), "clear_3 unlocks once clear_1 finishes");
+        passed++;
+    }
+
+    private static void testIdleReasonAccuracyAndRefresh() {
+        AtomicLong clock = new AtomicLong(10_500_000L);
+        FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
+        fm.registerBot("u1", "Bot1", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
+        fm.registerBot("u2", "Bot2", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 16, 64, 0);
+        fm.registerBot("u3", "Bot3", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 32, 64, 0);
+
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 3;
+        p.maxDistance = 0;
+
+        // 2 top-band chunks + 1 deeper chunk directly under col 0 (so gated while col 0 is held).
+        List<ChunkSpec> chunks = List.of(
+                new ChunkSpec("clear/0,0,64", 0, 0, 0, 0),
+                new ChunkSpec("clear/16,0,64", 1, 0, 16, 0),
+                new ChunkSpec("clear/0,0,56", 0, 0, 0, 0)
+        );
+        FleetJob job = fm.submitJob("p1", "IdleReasons", "{}", "minecraft:overworld", p, chunks, List.of(), "Admin");
+
+        WorkGrant g1 = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, null);
+        WorkGrant g2 = fm.claimWork("u2", "minecraft:overworld", 16, 64, 0, null);
+        // Bot3 goes idle while 2 chunks are in work and 1 deeper chunk is gated.
+        WorkGrant g3Idle = fm.claimWork("u3", "minecraft:overworld", 32, 64, 0, null);
+        assertTrue(g3Idle.idle, "Bot3 idles while both top chunks are held");
+        assertTrue(fm.bot("u3").idleReason.contains("2 chunk(s) in work (terrace/barrier limit)"),
+                "Idle reason should mention terrace/barrier limit with 2 in work, got: " + fm.bot("u3").idleReason);
+
+        // Bot2 finishes its chunk -> now only 1 chunk is in work (0,0,64), and 0,0,56 is still gated.
+        // Without Bot3 calling claimWork again, snapshot() must refresh Bot3's stale idleReason from 2 -> 1!
+        fm.reportChunk("u2", job.jobId, g2.chunkKey, ChunkState.DONE, "");
+        fm.snapshot();
+        assertTrue(fm.bot("u3").idleReason.contains("1 chunk(s) in work (terrace/barrier limit)"),
+                "snapshot() must refresh stale idle count to 1, got: " + fm.bot("u3").idleReason);
+
+        // Now finish 0,0,64 and have Bot1 claim 0,0,56 (last chunk left in the job).
+        fm.reportChunk("u1", job.jobId, g1.chunkKey, ChunkState.DONE, "");
+        WorkGrant last = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, g1.projectHash);
+        assertTrue("clear/0,0,56".equals(last.chunkKey), "Bot1 takes final chunk");
+        fm.snapshot();
+        assertTrue(fm.bot("u3").idleReason.contains("only 1 chunk(s) left, all in work"),
+                "Final chunk idle reason should say all left are in work, got: " + fm.bot("u3").idleReason);
         passed++;
     }
 
