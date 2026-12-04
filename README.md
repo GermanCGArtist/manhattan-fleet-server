@@ -35,7 +35,8 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 
 - **Harlem roads (0.4.0+, protocol v4):** the server keeps Manhattan's road database
   (`<world>/data/manhattan-roads.json`, with `.bak`), applies edits from operators (`road_edit`; an older change to
-  a road loses) and damage reports from bots (`road_report`: the piece becomes DEGRADED), and sends the whole
+  a road loses) and reports from bots (`road_report`: a piece a bot could not pass becomes DEGRADED; since 0.4.1 a report of
+  kind `damage` only marks the piece damaged and keeps it open), and sends the whole
   database to every bot after welcome and after each change (`road_sync`).
 
 ## Reliability (protocol v2, 0.2.0+)

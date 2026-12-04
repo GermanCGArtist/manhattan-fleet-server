@@ -18,6 +18,7 @@ final class RoadCoordinatorTest {
         testUpsertDeleteAndRevision();
         testOlderRoadLoses();
         testReportDegradesSegment();
+        testDamageReportKeepsSegmentOpen();
         testPersistenceAndCorruptFile();
         System.out.println("RoadCoordinatorTest: " + passed + " tests passed.");
         return passed;
@@ -82,6 +83,18 @@ final class RoadCoordinatorTest {
         JsonObject clear = new JsonObject();
         clear.addProperty("id", "rep-1");
         check(rc.applyEdit(edit(RoadCoordinator.OP_CLEAR_REPORT, clear)) && rc.reportCount() == 0, "report cleared");
+        passed++;
+    }
+
+    private static void testDamageReportKeepsSegmentOpen() {
+        RoadCoordinator rc = new RoadCoordinator();
+        rc.applyEdit(edit(RoadCoordinator.OP_UPSERT_ROAD, road("r-1", 10)));
+        JsonObject rep = JsonParser.parseString("{\"id\":\"rep-2\",\"kind\":\"damage\",\"road\":\"r-1\",\"carriageway\":\"r-1/0\",\"segment\":0,\"reason\":\"hole in the floor\"}").getAsJsonObject();
+        check(rc.applyReport(rep, "Bot1"), "damage report accepted");
+        JsonObject seg = rc.syncBody().getAsJsonObject("db").getAsJsonArray("roads").get(0).getAsJsonObject().getAsJsonArray("carriageways").get(0)
+                .getAsJsonObject().getAsJsonArray("segments").get(0).getAsJsonObject();
+        check(!seg.has("status") || !"DEGRADED".equals(seg.get("status").getAsString()), "damaged segment stays open");
+        check("hole in the floor".equals(seg.get("damage").getAsString()), "damage noted");
         passed++;
     }
 

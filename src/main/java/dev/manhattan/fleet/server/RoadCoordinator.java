@@ -295,8 +295,14 @@ public final class RoadCoordinator {
                 JsonArray segs = cw.has("segments") ? cw.getAsJsonArray("segments") : new JsonArray();
                 if (seg < segs.size()) {
                     JsonObject s = segs.get(seg).getAsJsonObject();
-                    s.addProperty("status", "DEGRADED");
-                    if (rep.has("reason")) s.addProperty("note", rep.get("reason").getAsString());
+                    String reason = rep.has("reason") ? rep.get("reason").getAsString() : "";
+                    boolean damage = rep.has("kind") && "damage".equals(rep.get("kind").getAsString());
+                    if (damage) {
+                        s.addProperty("damage", reason.isEmpty() ? "damaged" : reason);   // stays open, costs more
+                    } else {
+                        s.addProperty("status", "DEGRADED");
+                        if (!reason.isEmpty()) s.addProperty("note", reason);
+                    }
                 }
             }
         }
