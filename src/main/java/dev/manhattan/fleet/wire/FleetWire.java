@@ -107,6 +107,11 @@ public final class FleetWire {
     public static final String RECORDING_ORDER = "recording_order";
     /** The whole road database {"revision", "db"}: after welcome and after every change. */
     public static final String ROAD_SYNC = "road_sync";
+    /**
+     * A job's failure record, the answer to job_control {"action": "failures"}: every chunk that failed or was handed
+     * back, with the attempts (bot, time, outcome, category, reason, step, position, last messages).
+     */
+    public static final String FAILURE_LOG = "failure_log";
 
     // ------------------------------------------------------------------ chunk outcomes
     public static final String OUTCOME_DONE = "DONE";
@@ -137,7 +142,7 @@ public final class FleetWire {
     public static final String SCHEMA = "fleet-v4:hello,heartbeat,claim_work,chunk_report,chest_report,chest_lock,"
             + "sleep_status,submit_job,job_control,worker_control,path_intent,hazard_report,stock_report,reserve_items,recording_status,road_edit,road_report,packet_chunk|"
             + "welcome,fleet_snapshot,work_lease,report_ack,sleep_order,chest_sync,chest_lock_reply,worker_command,"
-            + "job_ack,error,peer_paths,hazard_sync,stock_sync,reserve_reply,recording_order,road_sync,packet_chunk";
+            + "job_ack,error,peer_paths,hazard_sync,stock_sync,reserve_reply,recording_order,road_sync,failure_log,packet_chunk";
 
     /** True when a peer speaking {@code version} can be served. */
     public static boolean isCompatible(int version) {

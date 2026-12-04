@@ -1136,6 +1136,12 @@ public final class FleetManager {
      */
     public ReportResult reportChunk(String botUuid, String jobId, String chunkKey, ChunkState outcome, String reason,
                                     long leaseEpoch, String msgId) {
+        return reportChunk(botUuid, jobId, chunkKey, outcome, reason, leaseEpoch, msgId, null);
+    }
+
+    /** As above, with what the bot saw when it gave up (kept in the chunk's attempts and the failure file). */
+    public ReportResult reportChunk(String botUuid, String jobId, String chunkKey, ChunkState outcome, String reason,
+                                    long leaseEpoch, String msgId, ReportContext ctx) {
         FleetJob job = jobs.get(jobId);
         if (job == null) return ReportResult.reject("unknown job " + jobId);
         ChunkEntry ce = job.chunks.get(chunkKey);
@@ -1165,6 +1171,9 @@ public final class FleetManager {
         ce.tries++;
         ce.reason = reason;
         ce.lastReportId = (msgId == null || msgId.isBlank()) ? null : msgId;
+        BotRecord reporter = bots.get(botUuid);
+        String botName = ce.ownerName != null ? ce.ownerName : reporter != null ? reporter.name : botUuid;
+        Attempt attempt = recordAttempt(ce, botName, outcome.name(), reason, ctx);
         if (outcome == ChunkState.DONE) {
             clearChunkOwner(job, ce, ChunkState.DONE);
             ce.doneCount++;
@@ -1176,6 +1185,7 @@ public final class FleetManager {
             ce.reason = (reason != null && !reason.isBlank())
                     ? reason + " (max retries " + config.maxChunkRetries + ")"
                     : "max retries " + config.maxChunkRetries;
+            attempt.outcome = ChunkState.FAILED.name();
         } else {
             clearChunkOwner(job, ce, ChunkState.DEFERRED);
             ce.nextRetryAtMs = clockMs.getAsLong() + config.deferCooldownSeconds * 1000L;
@@ -1185,10 +1195,117 @@ public final class FleetManager {
         if (bot != null && chunkKey.equals(bot.activeChunkKey)) {
             bot.activeChunkKey = null;
         }
+        if (outcome != ChunkState.DONE) emitFailure(job, ce, attempt);
 
         checkJobCompletion(job);
         dirty = true;
         return ReportResult.ok();
+    }
+
+    // ------------------------------------------------------------------ Failure records
+
+    /** Called with every attempt that did not end DONE (for the failure file next to the state file). */
+    public interface FailureSink {
+        void onFailure(FleetJob job, ChunkEntry chunk, Attempt attempt);
+    }
+
+    private FailureSink failureSink;
+
+    public void setFailureSink(FailureSink sink) {
+        this.failureSink = sink;
+    }
+
+    private void emitFailure(FleetJob job, ChunkEntry ce, Attempt a) {
+        if (failureSink == null) return;
+        try {
+            failureSink.onFailure(job, ce, a);
+        } catch (RuntimeException ignored) {
+            // the failure file is a diagnostic: it never breaks a report
+        }
+    }
+
+    /** Ends the chunk's current lease in its attempt list (newest last, capped, older ones without events). */
+    private Attempt recordAttempt(ChunkEntry ce, String botName, String outcome, String reason, ReportContext ctx) {
+        if (ce.attempts == null) ce.attempts = new ArrayList<>();
+        Attempt a = new Attempt();
+        a.epoch = ce.leaseEpoch;
+        a.bot = botName == null ? "" : botName;
+        a.startMs = ce.leaseStartMs;
+        a.endMs = clockMs.getAsLong();
+        a.outcome = outcome;
+        a.reason = clip(reason, 300);
+        if (ctx != null) {
+            a.step = clip(ctx.step, 120);
+            a.dimension = clip(ctx.dimension, 60);
+            a.pos = ctx.pos != null && ctx.pos.length == 3 ? ctx.pos.clone() : null;
+            if (ctx.events != null) {
+                int from = Math.max(0, ctx.events.size() - FailureLog.MAX_EVENTS);
+                for (String e : ctx.events.subList(from, ctx.events.size())) {
+                    if (e != null && !e.isBlank()) a.events.add(clip(e, 240));
+                }
+            }
+        }
+        a.category = "DONE".equals(outcome) ? "" : FailureCategory.classify(reason, a.step).name();
+        ce.attempts.add(a);
+        while (ce.attempts.size() > FailureLog.MAX_ATTEMPTS) ce.attempts.remove(0);
+        for (int i = 0; i < ce.attempts.size() - FailureLog.ATTEMPTS_WITH_EVENTS; i++) {
+            ce.attempts.get(i).events = new ArrayList<>();
+        }
+        ce.leaseStartMs = 0L;
+        return a;
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) return "";
+        String t = s.strip();
+        return t.length() <= max ? t : t.substring(0, max - 3) + "...";
+    }
+
+    /** The category of a chunk's last failed or handed-back attempt (or of its reason, for chunks from before). */
+    static FailureCategory categoryOf(ChunkEntry ce) {
+        if (ce.attempts != null) {
+            for (int i = ce.attempts.size() - 1; i >= 0; i--) {
+                Attempt a = ce.attempts.get(i);
+                if (a.category == null || a.category.isBlank()) continue;
+                try {
+                    return FailureCategory.valueOf(a.category);
+                } catch (IllegalArgumentException ignored) {
+                    break;
+                }
+            }
+        }
+        return FailureCategory.classify(ce.reason, null);
+    }
+
+    /** Every chunk of a job that failed or was handed back at least once, failed ones first; null for an unknown job. */
+    public FailureLog failureLog(String jobId) {
+        FleetJob job = jobs.get(jobId);
+        if (job == null) return null;
+        FailureLog log = new FailureLog();
+        log.jobId = job.jobId;
+        log.projectName = job.projectName;
+        log.generatedAtMs = clockMs.getAsLong();
+        List<ChunkFailure> failed = new ArrayList<>();
+        List<ChunkFailure> retrying = new ArrayList<>();
+        for (ChunkEntry ce : job.chunks.values()) {
+            boolean everFailed = ce.attempts != null && ce.attempts.stream().anyMatch(a -> !"DONE".equals(a.outcome));
+            if (ce.state != ChunkState.FAILED && !everFailed) continue;
+            ChunkFailure cf = new ChunkFailure();
+            cf.chunkKey = ce.chunkKey;
+            cf.state = ce.state;
+            cf.tries = ce.tries;
+            cf.reason = ce.reason == null ? "" : ce.reason;
+            cf.category = categoryOf(ce).name();
+            cf.centerX = ce.centerX;
+            cf.centerZ = ce.centerZ;
+            if (ce.attempts != null) cf.attempts.addAll(ce.attempts);
+            if (ce.state == ChunkState.FAILED) failed.add(cf); else retrying.add(cf);
+        }
+        log.failedChunks = failed.size();
+        log.retryingChunks = retrying.size();
+        for (ChunkFailure cf : failed) if (log.chunks.size() < FailureLog.MAX_CHUNKS) log.chunks.add(cf);
+        for (ChunkFailure cf : retrying) if (log.chunks.size() < FailureLog.MAX_CHUNKS) log.chunks.add(cf);
+        return log;
     }
 
     // ------------------------------------------------------------------ Hazards
@@ -1243,11 +1360,11 @@ public final class FleetManager {
             for (OwnedRef r : new ArrayList<>(e.getValue().values())) {
                 ChunkEntry ce = r.ce();
                 if (ce.state == ChunkState.CLAIMED && ce.leaseExpiresAtMs > 0 && nowMs >= ce.leaseExpiresAtMs) {
-                    clearChunkOwner(r.job(), ce, ChunkState.PENDING);
+                    expireLease(r.job(), ce, "lease expired: " + ce.ownerName + " stopped renewing it");
                     dirty = true;
                 } else if (ce.state == ChunkState.DISCONNECTED_GRACE && ce.graceExpiresAtMs > 0
                         && nowMs >= ce.graceExpiresAtMs) {
-                    clearChunkOwner(r.job(), ce, ChunkState.PENDING);
+                    expireLease(r.job(), ce, "lease expired: " + ce.ownerName + " went offline and did not come back in time");
                     dirty = true;
                 }
             }
@@ -1417,7 +1534,7 @@ public final class FleetManager {
                 if (ce.state != ChunkState.FAILED) continue;
                 String r = ce.reason == null || ce.reason.isBlank() ? "no reason given" : ce.reason.strip();
                 if (r.length() > 140) r = r.substring(0, 137) + "...";
-                reasons.merge(r, 1, Integer::sum);
+                reasons.merge("[" + categoryOf(ce).label + "] " + r, 1, Integer::sum);
             }
             reasons.entrySet().stream()
                     .sorted((a, b) -> b.getValue() - a.getValue())
@@ -1682,6 +1799,7 @@ public final class FleetManager {
             indexRemove(ce.ownerUuid, job, ce); // grace pre-emption: the old owner loses it
         }
         if (newEpoch || ce.leaseEpoch <= 0) ce.leaseEpoch++;
+        if (newEpoch || ce.leaseStartMs <= 0) ce.leaseStartMs = nowMs;
         setOwner(job, ce, bot);
         ce.state = ChunkState.CLAIMED;
         ce.leaseExpiresAtMs = nowMs + config.leaseTtlSeconds * 1000L;
@@ -1834,6 +1952,13 @@ public final class FleetManager {
         ce.ownerUuid = bot.uuid;
         ce.ownerName = bot.name;
         indexAdd(bot.uuid, job, ce);
+    }
+
+    /** A lease nobody reported on: recorded as an EXPIRED attempt (no retry is used up), the chunk goes back. */
+    private void expireLease(FleetJob job, ChunkEntry ce, String why) {
+        Attempt a = recordAttempt(ce, ce.ownerName, "EXPIRED", why, null);
+        clearChunkOwner(job, ce, ChunkState.PENDING);
+        emitFailure(job, ce, a);
     }
 
     /** Every owner release goes through here so the owner index stays right. */

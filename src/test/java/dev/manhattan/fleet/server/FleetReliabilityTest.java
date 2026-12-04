@@ -35,6 +35,8 @@ final class FleetReliabilityTest {
         testHazardDedupeAndCap();
         testStockReservations();
         testClaimThroughputWithManyBotsAndChunks();
+        testFailureRecordKeepsAttempts();
+        testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
         }
@@ -103,6 +105,94 @@ final class FleetReliabilityTest {
         check(r1.accepted() && !r1.duplicate(), "first applied");
         check(r2.accepted() && r2.duplicate(), "resend answered as duplicate");
         check(fm.jobsView().get(g.jobId).chunks.get(g.chunkKey).tries == 1, "resend must not count as a try");
+        passed++;
+    }
+
+    /** Every hand-back and lease expiry is kept per chunk (with the bot's context), sorted into a category and written to the sink. */
+    private static void testFailureRecordKeepsAttempts() {
+        AtomicLong clock = new AtomicLong(13_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A");
+        List<String> sunk = new ArrayList<>();
+        fm.setFailureSink((job, ce, a) -> sunk.add(ce.chunkKey + ":" + a.outcome + ":" + a.category));
+
+        // 1. a lease that runs out
+        WorkGrant g = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+        clock.addAndGet(45_000L);
+        fm.tick(clock.get());
+        ChunkEntry ce = fm.jobsView().get(g.jobId).chunks.get(g.chunkKey);
+        check(ce.attempts.size() == 1 && "EXPIRED".equals(ce.attempts.get(0).outcome), "expiry recorded: " + ce.attempts.size());
+        check("LEASE_LOST".equals(ce.attempts.get(0).category), "expiry is LEASE_LOST, got " + ce.attempts.get(0).category);
+        check(ce.tries == 0, "an expiry uses up no retry");
+
+        // 2. three hand-backs with context: the third fails the chunk
+        for (int i = 0; i < 3; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "claim " + i);
+            ReportContext ctx = new ReportContext();
+            ctx.step = "Emergency escape";
+            ctx.pos = new int[] {948, 46, 1279};
+            ctx.events = new ArrayList<>();
+            for (int e = 0; e < 40; e++) ctx.events.add("event " + e);
+            ReportResult r = fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED,
+                    "no progress for 10 min (Emergency escape)", w.leaseEpoch, "m" + i, ctx);
+            check(r.accepted(), "report " + i + ": " + r);
+        }
+        check(ce.state == ChunkState.FAILED, "failed after max retries");
+        Attempt last = ce.attempts.get(ce.attempts.size() - 1);
+        check("FAILED".equals(last.outcome) && "EMERGENCY".equals(last.category), "last: " + last.outcome + " " + last.category);
+        check(last.pos != null && last.pos[0] == 948 && "Emergency escape".equals(last.step), "context kept");
+        check(last.events.size() == FailureLog.MAX_EVENTS && last.events.get(0).equals("event 16"), "newest events kept, capped");
+        check(last.startMs > 0 && last.endMs - last.startMs == 0, "lease start recorded");
+        check(ce.attempts.get(0).events.isEmpty(), "old attempts drop events");
+        check(sunk.size() == 4 && sunk.get(3).endsWith(":FAILED:EMERGENCY"), "sink saw all: " + sunk);
+
+        // 3. the log and the job summary
+        FailureLog log = fm.failureLog(g.jobId);
+        check(log.failedChunks == 1 && log.chunks.size() == 1 && log.chunks.get(0).attempts.size() == 4, "failure log");
+        check(log.chunks.get(0).category.equals("EMERGENCY"), "log category");
+        JobSummary js = fm.snapshot().jobs.get(0);
+        check(js.failReasons.size() == 1 && js.failReasons.get(0).startsWith("1x [emergency"), "summary: " + js.failReasons);
+        String line = FailureFile.line(fm.jobsView().get(g.jobId), ce, last);
+        check(line.contains("\"chunk\":\"" + g.chunkKey + "\"") && line.contains("Emergency escape"), "file line: " + line);
+
+        // 4. history survives retry_failed, and stays capped
+        check(fm.retryFailedChunks(g.jobId) == 1, "retry");
+        for (int i = 0; i < 10; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            if (w.idle) {
+                fm.retryFailedChunks(g.jobId);
+                continue;
+            }
+            fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, "3 left", w.leaseEpoch, "r" + i, null);
+        }
+        check(ce.attempts.size() == FailureLog.MAX_ATTEMPTS, "attempts capped: " + ce.attempts.size());
+        check(fm.failureLog("nope") == null, "unknown job");
+        passed++;
+    }
+
+    private static void testFailureCategories() {
+        String[][] cases = {
+                {"no progress for 10 min (Emergency escape)", "EMERGENCY"},
+                {"no progress for 10 min (Paused)", "QUEUE_PAUSED"},
+                {"stuck at 948, 46, 1279 (no progress for 10 min twice here)", "BOT_STUCK"},
+                {"no progress for 10 min (Base trip [RESTOCK_TOOLS_FOOD])", "SUPPLIES"},
+                {"no progress for 10 min (Walking)", "STALL"},
+                {"chunk not loaded (max retries 3)", "NOT_LOADED"},
+                {"12 left", "LEFT_OVER"},
+                {"Stopped on task error (CLEAR_AREA): boom", "TASK_ERROR"},
+                {"All 8 configured beds are missing", "DEATH"},
+                {"Job job_184 cancelled by rablco", "EDITOR"},
+                {"lease expired: A went offline and did not come back in time", "LEASE_LOST"},
+                {"", "OTHER"},
+                {"repair the stairs", "OTHER"},
+        };
+        for (String[] c : cases) {
+            FailureCategory got = FailureCategory.classify(c[0], null);
+            check(got.name().equals(c[1]), "'" + c[0] + "' -> " + got + ", want " + c[1]);
+        }
+        check(FailureCategory.classify("no progress for 10 min", "Emergency escape") == FailureCategory.EMERGENCY, "step counts");
         passed++;
     }
 

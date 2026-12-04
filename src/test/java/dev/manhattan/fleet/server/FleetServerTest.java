@@ -694,7 +694,7 @@ public final class FleetServerTest {
         assertTrue(fm.jobsView().get(job.jobId).status == JobStatus.DONE, "all chunks settled: job DONE");
         JobSummary js = fm.snapshot().jobs.get(0);
         assertTrue(js.failedChunks == 2, "two failed chunks counted");
-        assertTrue(js.failReasons.size() == 1 && js.failReasons.get(0).equals("2x Not enough stone_bricks"),
+        assertTrue(js.failReasons.size() == 1 && js.failReasons.get(0).equals("2x [supplies short] Not enough stone_bricks"),
                 "fail reasons grouped: " + js.failReasons);
 
         assertTrue(fm.retryFailedChunks(job.jobId) == 2, "both failed chunks retried");

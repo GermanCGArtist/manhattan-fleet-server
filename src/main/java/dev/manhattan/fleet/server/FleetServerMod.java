@@ -113,6 +113,7 @@ public final class FleetServerMod implements ModInitializer {
                 LOG.error("[Fleet] {}", res.message());
             }
             manager.importState(res.state());
+            manager.setFailureSink(new FailureFile(statePath.resolveSibling("manhattan-fleet-failures.jsonl")));
             LOG.info("[Fleet] {}", roads.load(server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("manhattan-roads.json")));
         });
 
@@ -337,6 +338,15 @@ public final class FleetServerMod implements ModInitializer {
                         }
                     }
                     case "clear_finished" -> manager.clearFinishedJobs();
+                    case "failures" -> {
+                        FailureLog log = manager.failureLog(jobId);
+                        if (log == null) {
+                            sendError(player, "Unknown job " + jobId + ".");
+                        } else {
+                            send(player, FleetWire.FAILURE_LOG, GSON.toJsonTree(log));
+                        }
+                        return;   // a read: nothing changed, no snapshot or recording tick needed
+                    }
                     case "retry_failed" -> {
                         int n = manager.retryFailedChunks(jobId);
                         LOG.info("[Fleet] {} put {} failed chunks of {} back in the queue.", name, n, jobId);
@@ -475,7 +485,15 @@ public final class FleetServerMod implements ModInitializer {
                 String msgId = getStr(body, "msgId", null);
                 boolean wantNext = body.has("wantNext") && body.get("wantNext").getAsBoolean();
 
-                ReportResult res = manager.reportChunk(uuid, jobId, chunkKey, outcome, reason, epoch, msgId);
+                ReportContext ctx = null;
+                if (body.has("ctx") && body.get("ctx").isJsonObject()) {
+                    try {
+                        ctx = GSON.fromJson(body.get("ctx"), ReportContext.class);
+                    } catch (RuntimeException e) {
+                        LOG.debug("[Fleet] Unreadable report context from {}: {}", name, e.toString());
+                    }
+                }
+                ReportResult res = manager.reportChunk(uuid, jobId, chunkKey, outcome, reason, epoch, msgId, ctx);
                 if (!res.accepted()) {
                     LOG.info("[Fleet] Report {} {} from {} not applied: {}", chunkKey, outcome, name, res.reason());
                 }

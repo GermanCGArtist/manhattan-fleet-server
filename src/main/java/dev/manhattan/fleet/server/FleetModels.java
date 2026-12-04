@@ -134,6 +134,10 @@ public final class FleetModels {
         /** Accepted DONE reports (must end at exactly 1; more means work was done twice). */
         public int doneCount;
         public String doneBy;
+        /** When the current lease began (a grace rejoin keeps it). */
+        public long leaseStartMs;
+        /** What happened on the last {@link FailureLog#MAX_ATTEMPTS} leases of this chunk, oldest first. */
+        public List<Attempt> attempts = new ArrayList<>();
 
         public ChunkEntry() {}
 
@@ -299,6 +303,63 @@ public final class FleetModels {
         public String kind = "death";
         public String reportedBy;
         public long timestampMs;
+    }
+
+    /**
+     * One lease of a chunk and how it ended: reported by the bot (DONE, DEFERRED, FAILED) or by the server (EXPIRED:
+     * the bot stopped renewing or did not come back in time). Kept across "retry failed", so a chunk tells its story.
+     */
+    public static final class Attempt {
+        public long epoch;
+        public String bot = "";
+        public long startMs;
+        public long endMs;
+        public String outcome = "";
+        /** {@link FailureCategory} name, filled in by the server. */
+        public String category = "";
+        public String reason = "";
+        /** The bot's step text when it gave up (e.g. "Emergency escape"). */
+        public String step = "";
+        public String dimension = "";
+        /** Where the bot was, or null. */
+        public int[] pos;
+        /** The bot's last notable messages, oldest first ("23x ..." for repeats). */
+        public List<String> events = new ArrayList<>();
+    }
+
+    /** What a bot sends with a report besides outcome and reason (all optional; old bots send nothing). */
+    public static final class ReportContext {
+        public String step;
+        public String dimension;
+        public int[] pos;
+        public List<String> events;
+    }
+
+    /** The answer to job_control "failures": every chunk of a job that failed or was handed back, with its attempts. */
+    public static final class FailureLog {
+        public static final int MAX_ATTEMPTS = 8;
+        /** Older attempts drop their events to keep the state file small. */
+        public static final int ATTEMPTS_WITH_EVENTS = 3;
+        public static final int MAX_EVENTS = 24;
+        public static final int MAX_CHUNKS = 200;
+
+        public String jobId;
+        public String projectName;
+        public long generatedAtMs;
+        public int failedChunks;
+        public int retryingChunks;
+        public List<ChunkFailure> chunks = new ArrayList<>();
+    }
+
+    public static final class ChunkFailure {
+        public String chunkKey;
+        public ChunkState state;
+        public int tries;
+        public String category = "";
+        public String reason = "";
+        public int centerX;
+        public int centerZ;
+        public List<Attempt> attempts = new ArrayList<>();
     }
 
     /** Result of a chunk report: always answered with a report_ack. */
