@@ -10,6 +10,8 @@ import java.util.Locale;
 public enum FailureCategory {
     /** Stalled twice in the same place: the bot is stuck, not the chunk. */
     BOT_STUCK("bot stuck"),
+    /** The bot never got to the chunk (stuck far away on the way): uses no retry, see FleetManager. */
+    UNREACHED("bot could not get there"),
     /** Air, lava, water escape: the bot was fighting for its life instead of working. */
     EMERGENCY("emergency (water, air, lava)"),
     /** The bot's queue sat paused (a partial or error policy, an editor). */
@@ -45,6 +47,7 @@ public enum FailureCategory {
         String r = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
         String st = step == null ? "" : step.toLowerCase(Locale.ROOT);
         String all = r + " | " + st;
+        if (r.startsWith("could not reach")) return UNREACHED;
         if (r.contains("stuck at") || r.contains("bot is stuck")) return BOT_STUCK;
         if (containsAny(all, "emergency", "escape", "drown", "lava", "water") || all.matches("(?s).*\\bair\\b.*")) return EMERGENCY;
         if (containsAny(all, "(paused)", "pausing", "| paused")) return QUEUE_PAUSED;

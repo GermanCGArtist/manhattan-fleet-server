@@ -1168,7 +1168,20 @@ public final class FleetManager {
             return ReportResult.reject("no lease");
         }
 
-        ce.tries++;
+        // A bot that never got near the chunk says nothing about the chunk (B2 Los1 East, 2026-12-04: bots stuck 550
+        // blocks short handed back 33 chunks as "chunk not loaded" and failed 7 for good). Such a hand-back uses no
+        // retry, up to UNREACHED_LIMIT x the retries, so a chunk no bot can get to still ends.
+        boolean unreached = outcome == ChunkState.DEFERRED && isUnreached(ce, reason, ctx)
+                && ce.unreached < config.maxChunkRetries * UNREACHED_LIMIT;
+        if (unreached) {
+            ce.unreached++;
+            if (reason != null && !reason.startsWith("could not reach")) {
+                reason = "could not reach the chunk (" + reason + ", bot " + Math.round(Math.sqrt(
+                        distSq2D(ctx.pos[0], ctx.pos[2], ce.centerX, ce.centerZ))) + " blocks away)";
+            }
+        } else {
+            ce.tries++;
+        }
         ce.reason = reason;
         ce.lastReportId = (msgId == null || msgId.isBlank()) ? null : msgId;
         BotRecord reporter = bots.get(botUuid);
@@ -1200,6 +1213,21 @@ public final class FleetManager {
         checkJobCompletion(job);
         dirty = true;
         return ReportResult.ok();
+    }
+
+    /** Hand-backs that use no retry: this many times the retry limit, then they count again. */
+    static final int UNREACHED_LIMIT = 3;
+    /** A bot this far from a chunk's centre did not get there (its chunk-load range is far smaller). */
+    static final double UNREACHED_DISTANCE = 96.0;
+
+    /** True if the bot reporting {@code reason} never got near the chunk. */
+    static boolean isUnreached(ChunkEntry ce, String reason, ReportContext ctx) {
+        if (FailureCategory.classify(reason, null) == FailureCategory.UNREACHED) return true;
+        // older bots say "chunk not loaded" from anywhere: their position tells
+        if (reason == null || !reason.contains("not loaded") || ctx == null || ctx.pos == null || ctx.pos.length != 3) {
+            return false;
+        }
+        return distSq2D(ctx.pos[0], ctx.pos[2], ce.centerX, ce.centerZ) > UNREACHED_DISTANCE * UNREACHED_DISTANCE;
     }
 
     // ------------------------------------------------------------------ Failure records

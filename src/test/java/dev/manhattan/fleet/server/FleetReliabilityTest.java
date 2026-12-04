@@ -36,6 +36,7 @@ final class FleetReliabilityTest {
         testStockReservations();
         testClaimThroughputWithManyBotsAndChunks();
         testFailureRecordKeepsAttempts();
+        testUnreachedUsesNoRetry();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -109,6 +110,50 @@ final class FleetReliabilityTest {
     }
 
     /** Every hand-back and lease expiry is kept per chunk (with the bot's context), sorted into a category and written to the sink. */
+    /** B2 Los1 East (2026-12-04): bots stuck far short of their chunks must not fail them. */
+    private static void testUnreachedUsesNoRetry() {
+        AtomicLong clock = new AtomicLong(14_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A");
+        String[] reasons = {"chunk not loaded", "could not reach the chunk: stuck 600 blocks away at 1545, 65, 1297"};
+        int[][] positions = {{5000, 65, 5000}, {1545, 65, 1297}};
+        ChunkEntry ce = null;
+        for (int i = 0; i < 2; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "claim " + i);
+            ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            ReportContext ctx = new ReportContext();
+            ctx.pos = positions[i];
+            check(fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, reasons[i], w.leaseEpoch, "u" + i, ctx)
+                    .accepted(), "report " + i);
+        }
+        check(ce.tries == 0 && ce.unreached == 2, "unreached uses no retry: tries " + ce.tries + " unreached " + ce.unreached);
+        check(ce.state == ChunkState.DEFERRED, "still open: " + ce.state);
+        check(ce.attempts.get(0).reason.startsWith("could not reach the chunk (chunk not loaded, bot "),
+                "old bot's reason explained: " + ce.attempts.get(0).reason);
+        check("UNREACHED".equals(ce.attempts.get(0).category) && "UNREACHED".equals(ce.attempts.get(1).category),
+                "category UNREACHED");
+
+        // near the chunk, "not loaded" counts as before
+        clock.addAndGet(10 * 60_000L);
+        WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+        ReportContext near = new ReportContext();
+        near.pos = new int[] {ce.centerX + 5, 64, ce.centerZ};
+        fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, "chunk not loaded", w.leaseEpoch, "n", near);
+        check(ce.tries == 1, "near the chunk it counts: " + ce.tries);
+
+        // capped: after maxChunkRetries x UNREACHED_LIMIT such hand-backs they count again, so the chunk still ends
+        for (int i = 0; i < 40 && ce.state != ChunkState.FAILED; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant x = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            if (x.idle) continue;
+            ReportContext far = new ReportContext();
+            far.pos = new int[] {5000, 65, 5000};
+            fm.reportChunk("u0", x.jobId, x.chunkKey, ChunkState.DEFERRED, reasons[1], x.leaseEpoch, "c" + i, far);
+        }
+        check(ce.state == ChunkState.FAILED, "an unreachable chunk still ends: " + ce.state + " unreached " + ce.unreached);
+    }
+
     private static void testFailureRecordKeepsAttempts() {
         AtomicLong clock = new AtomicLong(13_000_000L);
         FleetManager fm = oneJob(clock, 1, "A");

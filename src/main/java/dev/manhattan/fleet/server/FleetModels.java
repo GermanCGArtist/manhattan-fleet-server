@@ -126,6 +126,8 @@ public final class FleetModels {
         public long graceExpiresAtMs;
         public long nextRetryAtMs;
         public int tries;
+        /** Hand-backs from bots that never got near the chunk; they use no retry (up to a cap, see FleetManager). */
+        public int unreached;
         public String reason;
         /** Raised on every grant; a report or lease renewal must name the current epoch. */
         public long leaseEpoch;
