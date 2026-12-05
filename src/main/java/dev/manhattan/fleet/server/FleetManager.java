@@ -432,8 +432,11 @@ public final class FleetManager {
                 phase, alertSummary, localBed, leaseEpoch, null, null, null, null, 0);
     }
 
-    /** Heartbeat including optional Flashback recording state. */
-    public void updateHeartbeat(String uuid, String dimension, int x, int y, int z,
+    /**
+     * Heartbeat including optional Flashback recording state. Returns why the bot must stop when it names a chunk it
+     * no longer holds (see {@link #lostLeaseReason}), else null.
+     */
+    public String updateHeartbeat(String uuid, String dimension, int x, int y, int z,
                                 double health, int food, int freeSlots, boolean inDanger,
                                 String activeJobId, String activeChunkKey, String phase,
                                 String alertSummary, int[] localBed, long leaseEpoch,
@@ -441,7 +444,7 @@ public final class FleetManager {
                                 String recordingJobId, String recordingSlotId, int recordingElapsedSec) {
         long now = clockMs.getAsLong();
         BotRecord bot = bots.get(uuid);
-        if (bot == null) return;
+        if (bot == null) return null;
         bot.online = true;
         if (dimension != null && !dimension.isBlank()) bot.dimension = dimension;
         bot.x = x;
@@ -474,33 +477,55 @@ public final class FleetManager {
         }
 
         // Renew the active lease when it is the one this bot holds.
-        if (activeJobId != null && activeChunkKey != null) {
-            FleetJob job = jobs.get(activeJobId);
-            if (job != null) {
-                ChunkEntry ce = job.chunks.get(activeChunkKey);
-                if (ce != null && ce.state == ChunkState.CLAIMED && uuid.equals(ce.ownerUuid)
-                        && (leaseEpoch <= 0 || leaseEpoch == ce.leaseEpoch)) {
-                    ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
-                    restoreRosterChunk(bot, job, ce);
-                } else if (ce != null && canReadopt(bot, job, ce, leaseEpoch)) {
-                    // Back from a death (chunk held in grace) or from a lapsed lease nobody else took: the bot is
-                    // still on this chunk, so it keeps it with the same epoch and its reports stay valid.
-                    setOwner(job, ce, bot);
-                    ce.state = ChunkState.CLAIMED;
-                    ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
-                    ce.graceExpiresAtMs = 0L;
-                    ce.nextRetryAtMs = 0L;
-                    restoreRosterChunk(bot, job, ce);
-                    dirty = true;
-                }
-            }
+        if (activeJobId == null || activeChunkKey == null) return null;
+        FleetJob job = jobs.get(activeJobId);
+        ChunkEntry ce = job == null ? null : job.chunks.get(activeChunkKey);
+        if (ce != null && ce.state == ChunkState.CLAIMED && uuid.equals(ce.ownerUuid)
+                && (leaseEpoch <= 0 || leaseEpoch == ce.leaseEpoch)) {
+            ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
+            restoreRosterChunk(bot, job, ce);
+            return null;
         }
+        if (ce != null && canReadopt(bot, job, ce, leaseEpoch)) {
+            // Back from a death (chunk held in grace) or from a lapsed lease nobody else took: the bot is
+            // still on this chunk, so it keeps it with the same epoch and its reports stay valid.
+            setOwner(job, ce, bot);
+            ce.state = ChunkState.CLAIMED;
+            ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
+            ce.graceExpiresAtMs = 0L;
+            ce.nextRetryAtMs = 0L;
+            restoreRosterChunk(bot, job, ce);
+            dirty = true;
+            return null;
+        }
+        return lostLeaseReason(bot, job, ce, activeJobId, activeChunkKey, leaseEpoch);
+    }
+
+    /**
+     * Why a bot that names {@code chunkKey} in its heartbeat no longer holds it, or null when that is not certain (it
+     * still owns the chunk under a newer epoch, or already owns other work, so the heartbeat crossed a hand-off or a
+     * stop on the wire). The bot is told to stop: otherwise it digs a chunk someone else has, its report is refused,
+     * and the roster shows it IDLE all the while.
+     */
+    private String lostLeaseReason(BotRecord bot, FleetJob job, ChunkEntry ce, String jobId, String chunkKey,
+                                   long leaseEpoch) {
+        if (leaseEpoch <= 0) return null;                          // an old client: no epoch, no certainty
+        if (ce != null && bot.uuid.equals(ce.ownerUuid)) return null; // its own chunk under a newer grant
+        if (!ownedBy(bot.uuid).isEmpty()) return null;             // it has newer work: this heartbeat is stale
+        String why;
+        if (job == null || ce == null) why = "the job is gone";
+        else if (job.status.ended()) why = "the job ended (" + job.status.name().toLowerCase(Locale.ROOT) + ")";
+        else if (ce.state == ChunkState.DONE) why = "the chunk is already done";
+        else if (ce.ownerUuid != null) why = "the chunk now belongs to " + ce.ownerName;
+        else why = "the lease ran out (" + ce.state.name().toLowerCase(Locale.ROOT) + ")";
+        return "Lost the lease on " + chunkKey + " of " + jobId + ": " + why + ".";
     }
 
     /** Whether a heartbeat naming {@code ce} at {@code leaseEpoch} may take the chunk back for {@code bot}. */
     private boolean canReadopt(BotRecord bot, FleetJob job, ChunkEntry ce, long leaseEpoch) {
         if (leaseEpoch <= 0 || leaseEpoch != ce.leaseEpoch) return false;
-        if (job.status != JobStatus.ACTIVE || bot.held) return false;
+        // a paused job keeps the chunks its bots are on (they finish them), so a paused one is taken back too
+        if ((job.status != JobStatus.ACTIVE && job.status != JobStatus.PAUSED) || bot.held) return false;
         if (bot.pinnedJobId != null && !bot.pinnedJobId.equals(job.jobId)) return false;
         if (ce.state == ChunkState.DISCONNECTED_GRACE) return bot.uuid.equals(ce.ownerUuid);
         if (ce.state != ChunkState.PENDING || ce.ownerUuid != null) return false;

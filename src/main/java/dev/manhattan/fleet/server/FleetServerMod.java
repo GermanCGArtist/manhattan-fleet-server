@@ -476,10 +476,16 @@ public final class FleetServerMod implements ModInitializer {
                 String recordingSlotId = getStr(body, "recordingSlotId", null);
                 int recordingElapsedSec = getInt(body, "recordingElapsedSec", 0);
 
-                manager.updateHeartbeat(uuid, dim,
+                String lostLease = manager.updateHeartbeat(uuid, dim,
                         player.getBlockX(), player.getBlockY(), player.getBlockZ(),
                         health, food, freeSlots, inDanger, activeJobId, activeChunkKey, phase, alertSummary, localBed,
                         epoch, hasFlashback, flashbackVersion, recordingJobId, recordingSlotId, recordingElapsedSec);
+                if (lostLease != null) {
+                    // it digs a chunk it no longer holds: stop it, it claims fresh work
+                    LOG.info("[Fleet] {}: {}", name, lostLease);
+                    sendWorkerStop(server, uuid, activeJobId, lostLease);
+                    snapshotDirty = true;
+                }
                 if (body.has("step")) manager.setBotStep(uuid, getStr(body, "step", ""));
             }
 
