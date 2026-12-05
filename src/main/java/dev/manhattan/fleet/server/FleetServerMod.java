@@ -269,6 +269,7 @@ public final class FleetServerMod implements ModInitializer {
                 welcome.addProperty("protocolVersion", FleetWire.PROTOCOL_VERSION);
                 welcome.addProperty("schema", FleetWire.SCHEMA);
                 welcome.addProperty("editorAllowed", isEditorAllowed(player));
+                welcome.addProperty("clearErrors", true);   // worker_control "clear_errors" is relayed
                 welcome.addProperty("worldId", server.getWorldData().getLevelName());
                 welcome.add("snapshot", GSON.toJsonTree(manager.snapshot()));
                 welcome.add("hazards", GSON.toJsonTree(manager.hazards()));
@@ -430,6 +431,12 @@ public final class FleetServerMod implements ModInitializer {
                     }
                     case "resume" -> manager.resumeWorker(botUuid);
                     case "unpin" -> manager.unpinWorker(botUuid);
+                    case "clear_errors" -> {
+                        // The halt and the errors live on the bot's client; its next heartbeat shows the result.
+                        if (!sendWorkerCommand(server, botUuid, "clear_errors", "", "Errors cleared by " + name)) {
+                            sendError(player, "Cannot clear errors: that bot is not online.");
+                        }
+                    }
                     case "reassign" -> {
                         if (manager.reassignWorker(botUuid, targetJobId)) {
                             sendWorkerStop(server, botUuid, "", "Reassigned to " + targetJobId + " by " + name);
@@ -741,21 +748,28 @@ public final class FleetServerMod implements ModInitializer {
     }
 
     private void sendWorkerStop(MinecraftServer server, String botUuid, String jobId, String reason) {
-        if (botUuid == null || botUuid.isBlank()) return;
+        sendWorkerCommand(server, botUuid, "stop", jobId, reason != null ? reason : "Stopped by Fleet Editor");
+    }
+
+    /** False when the bot is not online (or its uuid is unreadable). */
+    private boolean sendWorkerCommand(MinecraftServer server, String botUuid, String action, String jobId,
+                                      String reason) {
+        if (botUuid == null || botUuid.isBlank()) return false;
         UUID id;
         try {
             id = UUID.fromString(botUuid);
         } catch (IllegalArgumentException e) {
-            LOG.warn("[Fleet] Cannot stop worker '{}': not a UUID.", botUuid);
-            return;
+            LOG.warn("[Fleet] Cannot send {} to worker '{}': not a UUID.", action, botUuid);
+            return false;
         }
         ServerPlayer target = server.getPlayerList().getPlayer(id);
-        if (target == null) return;
+        if (target == null) return false;
         JsonObject body = new JsonObject();
-        body.addProperty("action", "stop");
+        body.addProperty("action", action);
         body.addProperty("jobId", jobId != null ? jobId : "");
-        body.addProperty("reason", reason != null ? reason : "Stopped by Fleet Editor");
+        body.addProperty("reason", reason);
         send(target, FleetWire.WORKER_COMMAND, body);
+        return true;
     }
 
     private void sendSleepOrder(MinecraftServer server, SleepCoordinator.SleepOrder order) {

@@ -28,6 +28,8 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
 - **Pinned bots (0.3.0+):** assigning or adding a bot to a job pins it there until the job ends or it is unpinned.
   The pin ignores queue order, range, tags and `maxBots`, and survives deaths, reconnects and server restarts. Each
   bot reports what it is doing, and the server says why an idle bot is idle.
+- **Clear errors remotely:** the Editor sends `worker_control` `clear_errors`; the server relays it to the bot,
+  which drops its safety halt, last error and cooldown. A Hold stays. The welcome says `clearErrors: true`.
 - **Server commands:** `/fleet status`, `/fleet workers`, `/fleet pause|resume|cancel|retry <jobId>`,
   `/fleet scale <jobId> <maxBots>`, `/fleet add <jobId> <bot>`, `/fleet remove <jobId> <bot>`,
   `/fleet hold <bot>`, `/fleet unhold <bot>`, `/fleet queue`, `/fleet move <jobId> <up|down|top|bottom>`,
