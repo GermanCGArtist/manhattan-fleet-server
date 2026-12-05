@@ -558,7 +558,7 @@ public final class FleetManager {
             ce.tries = 0;
             n++;
         }
-        if (n > 0 && job.status == JobStatus.DONE) {
+        if (n > 0 && (job.status == JobStatus.DONE || job.status == JobStatus.INCOMPLETE)) {
             job.status = JobStatus.ACTIVE;
             job.statusReason = "";
         }
@@ -607,7 +607,7 @@ public final class FleetManager {
         return new ArrayList<>(affected);
     }
 
-    /** Removes all DONE and CANCELLED jobs from the server queue. */
+    /** Removes all DONE and CANCELLED jobs from the server queue (an INCOMPLETE job stays: it still has work left). */
     public int clearFinishedJobs() {
         int removed = 0;
         Iterator<Map.Entry<String, FleetJob>> it = jobs.entrySet().iterator();
@@ -1013,7 +1013,7 @@ public final class FleetManager {
         // 2. Pinned by an editor: only that job, whatever the queue order, distance, tag or bot limit say.
         if (bot.pinnedJobId != null) {
             FleetJob pinned = jobs.get(bot.pinnedJobId);
-            if (pinned == null || pinned.status == JobStatus.DONE || pinned.status == JobStatus.CANCELLED) {
+            if (pinned == null || pinned.status.ended()) {
                 bot.pinnedJobId = null; // the job ended: back to the queue
                 dirty = true;
             } else {
@@ -1597,7 +1597,7 @@ public final class FleetManager {
     private String computeIdleReason(BotRecord bot, long nowMs) {
         if (bot.pinnedJobId != null) {
             FleetJob pinned = jobs.get(bot.pinnedJobId);
-            if (pinned != null && pinned.status != JobStatus.DONE && pinned.status != JobStatus.CANCELLED) {
+            if (pinned != null && !pinned.status.ended()) {
                 if (pinned.status == JobStatus.PAUSED) return "pinned to " + pinned.jobId + ", which is paused";
                 if (pinned.projectJson == null) return "pinned to " + pinned.jobId + ", whose project file is missing on the server";
                 if (!pinned.dimension.equals(bot.dimension)) {
@@ -2085,12 +2085,20 @@ public final class FleetManager {
 
     private void checkJobCompletion(FleetJob job) {
         if (job.status != JobStatus.ACTIVE) return;
+        int failed = 0;
         for (ChunkEntry ce : job.chunks.values()) {
             if (ce.state != ChunkState.DONE && ce.state != ChunkState.FAILED) {
                 return;
             }
+            if (ce.state == ChunkState.FAILED) failed++;
         }
-        job.status = JobStatus.DONE;
+        // a FAILED chunk is settled, not finished: the job ends INCOMPLETE so it does not pass for done with work left
+        if (failed > 0) {
+            job.status = JobStatus.INCOMPLETE;
+            job.statusReason = failed + " of " + job.chunks.size() + " chunk(s) failed - retry them to finish the job";
+        } else {
+            job.status = JobStatus.DONE;
+        }
         clearPinsTo(job.jobId);
         dirty = true;
     }

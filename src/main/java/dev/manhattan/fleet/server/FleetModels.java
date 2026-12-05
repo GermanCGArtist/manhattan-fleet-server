@@ -29,7 +29,17 @@ public final class FleetModels {
         ACTIVE,
         PAUSED,
         DONE,
-        CANCELLED
+        /**
+         * Every chunk settled, but some FAILED: the job stopped with work left standing (B2 East, 2026-12-04, looked
+         * DONE with dozens of chunks never dug). "Retry failed chunks" makes it ACTIVE again.
+         */
+        INCOMPLETE,
+        CANCELLED;
+
+        /** No more work is handed out for it: DONE, INCOMPLETE or CANCELLED. */
+        public boolean ended() {
+            return this == DONE || this == INCOMPLETE || this == CANCELLED;
+        }
     }
 
     public enum ChunkState {

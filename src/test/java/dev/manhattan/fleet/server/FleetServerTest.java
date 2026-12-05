@@ -841,7 +841,11 @@ public final class FleetServerTest {
             fm.reportChunk("u1", job.jobId, g.chunkKey,
                     i == 0 ? ChunkState.DONE : ChunkState.FAILED, i == 0 ? "" : "Not enough stone_bricks");
         }
-        assertTrue(fm.jobsView().get(job.jobId).status == JobStatus.DONE, "all chunks settled: job DONE");
+        assertTrue(fm.jobsView().get(job.jobId).status == JobStatus.INCOMPLETE, "all chunks settled, two failed: job INCOMPLETE");
+        assertTrue(fm.jobsView().get(job.jobId).statusReason.startsWith("2 of 3 chunk(s) failed"),
+                "says how many failed: " + fm.jobsView().get(job.jobId).statusReason);
+        fm.clearFinishedJobs();
+        assertTrue(fm.jobsView().containsKey(job.jobId), "clear finished keeps an INCOMPLETE job");
         JobSummary js = fm.snapshot().jobs.get(0);
         assertTrue(js.failedChunks == 2, "two failed chunks counted");
         assertTrue(js.failReasons.size() == 1 && js.failReasons.get(0).equals("2x [supplies short] Not enough stone_bricks"),

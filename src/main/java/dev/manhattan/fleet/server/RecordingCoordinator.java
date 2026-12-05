@@ -88,7 +88,7 @@ public final class RecordingCoordinator {
             if (job.status != JobStatus.ACTIVE || !job.recording.enabled) {
                 if (!job.activeRecorders.isEmpty()) {
                     String reason = switch (job.status) {
-                        case DONE -> "job_done";
+                        case DONE, INCOMPLETE -> "job_done";
                         case PAUSED -> "job_paused";
                         case CANCELLED -> "job_cancelled";
                         default -> "disabled";

@@ -558,7 +558,7 @@ final class FleetReliabilityTest {
             long nextRestart = clock.get() + 60_000L + rnd.nextInt(60_000);
             long deadline = clock.get() + 3L * 60L * 60_000L;
 
-            while (fm[0].jobsView().get(jobId).status != JobStatus.DONE) {
+            while (!fm[0].jobsView().get(jobId).status.ended()) {
                 long now = clock.addAndGet(250L);
                 check(now < deadline, "chaos seed " + seed + ": job did not finish within 3 simulated hours ("
                         + summary(fm[0].jobsView().get(jobId)) + ")");
