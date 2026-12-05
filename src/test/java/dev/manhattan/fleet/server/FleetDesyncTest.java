@@ -47,6 +47,7 @@ final class FleetDesyncTest {
         n += run(failed, FleetDesyncTest::testDisconnectShortAndLong);
         n += run(failed, FleetDesyncTest::testServerRestart);
         n += run(failed, FleetDesyncTest::testDeathDuringHandOff);
+        n += run(failed, FleetDesyncTest::testJobReaddedWithSameChunkKeys);
         n += run(failed, FleetDesyncTest::testChaos);
         if (!failed.isEmpty()) throw new AssertionError("FleetDesyncTest: " + failed.size() + " failed\n"
                 + String.join("\n", failed));
@@ -135,6 +136,22 @@ final class FleetDesyncTest {
         c.at(30_000, () -> c.cancelJob(x));
         c.runToEnd(30 * 60_000L);
         c.assertClean("cancel", false);
+    }
+
+    /**
+     * B2 Los2, 2026-12-05: every job was cancelled and the project added again. The new job has the same chunk keys and
+     * starts at epoch 1 again, so a bot drops each lease it already reported under the old job as a late copy. The
+     * server must not keep re-sending (and renewing) that same lease: the bot stood still for good, shown WORKING.
+     */
+    private static void testJobReaddedWithSameChunkKeys() {
+        Sim s = new Sim(11, 2);
+        String old = s.job("los2", 10);
+        s.at(4 * 60_000L, () -> {
+            s.cancelJob(old);
+            s.job("los2", 10);
+        });
+        s.runToEnd(40 * 60_000L);
+        s.assertClean("job re-added with the same chunk keys", false);
     }
 
     /** A 10 s disconnect (inside the grace) and a 2 min one (past it). */

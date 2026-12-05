@@ -1069,7 +1069,11 @@ public final class FleetManager {
             ChunkEntry ce = r.ce();
             if (job.status != JobStatus.ACTIVE || !job.dimension.equals(bot.dimension)) continue;
             boolean wasGrace = ce.state == ChunkState.DISCONNECTED_GRACE;
-            return grantChunk(bot, job, ce, knownProjectHash, now, wasGrace, false);
+            // A bot that claims while it still holds a CLAIMED chunk has lost track of it. Re-sending the same epoch
+            // can look like a lease it already reported (B2 Los2, 2026-12-05: a re-added job reused the chunk keys,
+            // the bot dropped the lease, and every claim re-sent and renewed it, so it stood still for good while the
+            // panel said WORKING). A new epoch is always taken; a report under the old one is answered as stale.
+            return grantChunk(bot, job, ce, knownProjectHash, now, wasGrace, !wasGrace);
         }
 
         // 2. Pinned by an editor: only that job, whatever the queue order, distance, tag or bot limit say.
