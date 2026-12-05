@@ -26,6 +26,8 @@ final class FleetQueueTest {
         testDefaultRangeIsUnlimitedAndRangeReason(); n++;
         testLegacyJobsGetQueuePositions(); n++;
         testPinPersists(); n++;
+        testDeathKeepsTheChunkForItsBot(); n++;
+        testLapsedLeaseReadoptedByHeartbeat(); n++;
         System.out.println("FleetQueueTest: " + n + " tests passed.");
         return n;
     }
@@ -246,6 +248,50 @@ final class FleetQueueTest {
         for (FleetJob j : st.jobs) j.projectJson = "{}";
         restarted.importState(st);
         assertTrue(a.jobId.equals(restarted.bot("u1").pinnedJobId), "a pin survives a server restart");
+    }
+
+    /** A bot that dies keeps its chunk: its next heartbeat after respawning takes it back with the same epoch. */
+    private static void testDeathKeepsTheChunkForItsBot() {
+        AtomicLong clock = new AtomicLong(107_000_000L);
+        FleetManager fm = fleet(clock, 2);
+        FleetJob a = fm.submitJob("a", "A", "{}", OW, pool(2), row("a", 2, 0), List.of(), "Ed");
+        WorkGrant g = claim(fm, "u1");
+        assertTrue(!g.idle, "Bot1 gets a chunk");
+
+        fm.onBotDeath("u1");
+        ChunkEntry ce = a.chunks.get(g.chunkKey);
+        assertTrue(ce.state == ChunkState.DISCONNECTED_GRACE && "u1".equals(ce.ownerUuid), "death holds the chunk");
+        WorkGrant other = claim(fm, "u2");
+        assertTrue(!other.idle && !g.chunkKey.equals(other.chunkKey), "Bot2 takes a free chunk, not the held one");
+
+        clock.addAndGet(5_000);
+        fm.updateHeartbeat("u1", OW, 0, 64, 0, 20, 20, 10, false, g.jobId, g.chunkKey, "WORKING", "", null,
+                g.leaseEpoch);
+        assertTrue(ce.state == ChunkState.CLAIMED && "u1".equals(ce.ownerUuid), "the heartbeat takes it back");
+        assertTrue(g.chunkKey.equals(fm.bot("u1").activeChunkKey), "the roster shows the chunk again");
+        assertTrue(ce.leaseEpoch == g.leaseEpoch, "same epoch");
+        assertTrue(fm.verifyOwnerIndex() == null, "owner index intact");
+        finish(fm, "u1", g);
+    }
+
+    /** A lease that lapsed while nobody took the chunk comes back on the owner's heartbeat. */
+    private static void testLapsedLeaseReadoptedByHeartbeat() {
+        AtomicLong clock = new AtomicLong(108_000_000L);
+        FleetManager fm = fleet(clock, 1);
+        FleetJob a = fm.submitJob("a", "A", "{}", OW, pool(1), row("a", 2, 0), List.of(), "Ed");
+        WorkGrant g = claim(fm, "u1");
+        clock.addAndGet(120_000);
+        fm.tick(clock.get());
+        ChunkEntry ce = a.chunks.get(g.chunkKey);
+        assertTrue(ce.state == ChunkState.PENDING, "the lease lapsed");
+        fm.updateHeartbeat("u1", OW, 0, 64, 0, 20, 20, 10, false, g.jobId, g.chunkKey, "WORKING", "", null,
+                g.leaseEpoch);
+        assertTrue(ce.state == ChunkState.CLAIMED && "u1".equals(ce.ownerUuid), "re-adopted by the heartbeat");
+        assertTrue(fm.verifyOwnerIndex() == null, "owner index intact");
+        fm.updateHeartbeat("u1", OW, 0, 64, 0, 20, 20, 10, false, g.jobId, g.chunkKey, "WORKING", "", null,
+                g.leaseEpoch + 1);
+        assertTrue(ce.leaseEpoch == g.leaseEpoch, "a wrong epoch changes nothing");
+        finish(fm, "u1", g);
     }
 
     private static void assertTrue(boolean cond, String msg) {

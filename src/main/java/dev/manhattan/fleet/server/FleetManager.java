@@ -385,13 +385,23 @@ public final class FleetManager {
             bot.inDanger = true;
             bot.activeChunkKey = null;
             bot.phase = "DEAD";
-            bot.alertSummary = "Died; leases released";
+            bot.alertSummary = "Died; chunk held for its return";
             bot.recordingJobId = null;
             bot.recordingSlotId = null;
             bot.recordingElapsedSec = 0;
         }
+        // The client keeps its grant through a death and goes back to the same chunk after respawning, so the
+        // chunk is held like after a disconnect: the bot's next heartbeat (or claim) takes it back, same epoch.
+        // Releasing it outright left the bot working a chunk the roster showed as free (IDLE, stale reports).
+        long graceMs = config.rejoinGraceSeconds * 1000L;
         for (OwnedRef r : ownedBy(uuid)) {
-            clearChunkOwner(r.job(), r.ce(), ChunkState.PENDING);
+            ChunkEntry ce = r.ce();
+            if (ce.state == ChunkState.CLAIMED && graceMs > 0) {
+                ce.state = ChunkState.DISCONNECTED_GRACE;
+                ce.graceExpiresAtMs = now + graceMs;
+            } else if (ce.state != ChunkState.DISCONNECTED_GRACE) {
+                clearChunkOwner(r.job(), ce, ChunkState.PENDING);
+            }
             dirty = true;
         }
         chestCoordinator.releaseAllForBot(uuid);
@@ -471,9 +481,36 @@ public final class FleetManager {
                 if (ce != null && ce.state == ChunkState.CLAIMED && uuid.equals(ce.ownerUuid)
                         && (leaseEpoch <= 0 || leaseEpoch == ce.leaseEpoch)) {
                     ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
+                    restoreRosterChunk(bot, job, ce);
+                } else if (ce != null && canReadopt(bot, job, ce, leaseEpoch)) {
+                    // Back from a death (chunk held in grace) or from a lapsed lease nobody else took: the bot is
+                    // still on this chunk, so it keeps it with the same epoch and its reports stay valid.
+                    setOwner(job, ce, bot);
+                    ce.state = ChunkState.CLAIMED;
+                    ce.leaseExpiresAtMs = now + config.leaseTtlSeconds * 1000L;
+                    ce.graceExpiresAtMs = 0L;
+                    ce.nextRetryAtMs = 0L;
+                    restoreRosterChunk(bot, job, ce);
+                    dirty = true;
                 }
             }
         }
+    }
+
+    /** Whether a heartbeat naming {@code ce} at {@code leaseEpoch} may take the chunk back for {@code bot}. */
+    private boolean canReadopt(BotRecord bot, FleetJob job, ChunkEntry ce, long leaseEpoch) {
+        if (leaseEpoch <= 0 || leaseEpoch != ce.leaseEpoch) return false;
+        if (job.status != JobStatus.ACTIVE || bot.held) return false;
+        if (bot.pinnedJobId != null && !bot.pinnedJobId.equals(job.jobId)) return false;
+        if (ce.state == ChunkState.DISCONNECTED_GRACE) return bot.uuid.equals(ce.ownerUuid);
+        if (ce.state != ChunkState.PENDING || ce.ownerUuid != null) return false;
+        return ownedBy(bot.uuid).isEmpty(); // a lapsed lease: only while the bot holds nothing else
+    }
+
+    private static void restoreRosterChunk(BotRecord bot, FleetJob job, ChunkEntry ce) {
+        bot.activeJobId = job.jobId;
+        bot.activeChunkKey = ce.chunkKey;
+        bot.idleReason = "";
     }
 
     // ------------------------------------------------------------------ Job Management
