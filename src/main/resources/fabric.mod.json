@@ -5,6 +5,7 @@
   "name": "Manhattan Fleet Server",
   "description": "Lean server-side Fabric coordinator for multi-bot Manhattan fleets: project job queues, lease-based chunk claiming with rejoin grace, coordinated 1-player sleeping, shared chest locks, and the optional Westside crafting companion (shift-to-grid, recipe list).",
   "license": "MIT",
+  "icon": "assets/manhattan-fleet-server/icon.png",
   "environment": "*",
   "entrypoints": {
     "main": [
