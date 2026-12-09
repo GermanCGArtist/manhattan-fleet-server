@@ -39,6 +39,9 @@ final class FleetReliabilityTest {
         testUnreachedUsesNoRetry();
         testSupplyShortUsesNoRetry();
         testUnchangedWetLeftoverUsesNoRetry();
+        testUnchangedCountLeftoverUsesNoRetry();
+        testStuckBotUsesNoRetry();
+        testOverlappingJobWaits();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -185,6 +188,76 @@ final class FleetReliabilityTest {
         check(ce.state == ChunkState.FAILED && ce.reason.contains("unchanged after 3 looks"),
                 "then it fails with a reason for a person: " + ce.state + " " + ce.reason);
         check(fm.retryFailedChunks(w.jobId) == 1 && ce.wetUnchanged == 0, "retry resets the count");
+        passed++;
+    }
+
+    /** B2 Los2 (2026-12-09): one edge water cell / one wall block failed chunks as "1 left" try after try. */
+    private static void testUnchangedCountLeftoverUsesNoRetry() {
+        check(FleetManager.isCountLeftover("1 left") && FleetManager.isCountLeftover("nothing done: 1 left")
+                && FleetManager.isCountLeftover("1 left (and 10 next to water or lava)")
+                && FleetManager.isCountLeftover("3 left after verification")
+                && !FleetManager.isCountLeftover("16 left next to water or lava (fill the water, then retry the failed chunks)")
+                && !FleetManager.isCountLeftover("supplies short: 1 left"), "count leftover pattern");
+        AtomicLong clock = new AtomicLong(17_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A", "B");
+        ChunkEntry ce = null;
+        String[] reasons = {"1 left (and 10 next to water or lava)", "nothing done: 1 left (and 10 next to water or lava)",
+                "1 left (and 10 next to water or lava)", "nothing done: 1 left (and 10 next to water or lava)"};
+        for (int i = 0; i < reasons.length; i++) {
+            clock.addAndGet(31 * 60_000L);
+            String bot = "u" + (i % 2);
+            WorkGrant w = fm.claimWork(bot, "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "count claim " + i);
+            ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            fm.reportChunk(bot, w.jobId, w.chunkKey, ChunkState.DEFERRED, reasons[i], w.leaseEpoch, "k" + i, null);
+        }
+        check(ce.tries == 1, "only the first \"1 left\" uses a retry: " + ce.tries);
+        check(ce.state == ChunkState.FAILED && ce.reason.contains("cannot get at these blocks"),
+                "after 3 unchanged looks it fails for a person: " + ce.state + " " + ce.reason);
+        passed++;
+    }
+
+    /** 2026-12-09: a bot stuck in a pit handed back ten chunks with nothing done, one retry each. */
+    private static void testStuckBotUsesNoRetry() {
+        AtomicLong clock = new AtomicLong(18_000_000L);
+        FleetManager fm = oneJob(clock, 4, "A");
+        List<ChunkEntry> seen = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "stuck claim " + i);
+            ChunkEntry ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            if (!seen.contains(ce)) seen.add(ce);
+            fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, "nothing done: " + (100 + i) + " left",
+                    w.leaseEpoch, "s" + i, null);
+        }
+        int tries = 0;
+        for (ChunkEntry ce : seen) tries += ce.tries;
+        check(tries == 1, "only the first chunk with nothing done uses a retry: " + tries);
+        ChunkEntry last = seen.get(seen.size() - 1);
+        check("BOT_STUCK".equals(last.attempts.get(last.attempts.size() - 1).category)
+                && last.reason.contains("did nothing on"), "named as a stuck bot: " + last.reason);
+        // a hand-back with something done ends the streak
+        clock.addAndGet(10 * 60_000L);
+        WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+        fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, "7 left", w.leaseEpoch, "s9", null);
+        check(fm.botsView().stream().filter(b -> b.uuid.equals("u0")).findFirst().orElseThrow().nothingDoneStreak == 0, "streak reset");
+        passed++;
+    }
+
+    /** B2 Los2 (2026-12-09): job_204 and job_205, one project submitted twice, fought over the same chunks. */
+    private static void testOverlappingJobWaits() {
+        AtomicLong clock = new AtomicLong(19_000_000L);
+        FleetManager fm = oneJob(clock, 2, "A");
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 64;
+        p.maxDistance = 0;
+        List<ChunkSpec> specs = List.of(new ChunkSpec("t/0,0", 0, 0, 0, 0));
+        FleetJob second = fm.submitJob("p", "P", "{\"id\":\"p\"}", "minecraft:overworld", p, specs, List.of(), "Ed");
+        check(second.waitForPrevious && second.statusReason.contains("same chunks"), "overlapping job waits: " + second.statusReason);
+        List<ChunkSpec> other = List.of(new ChunkSpec("u/0,0", 0, 0, 0, 0));
+        FleetJob third = fm.submitJob("q", "Q", "{\"id\":\"q\"}", "minecraft:overworld", p, other, List.of(), "Ed");
+        check(!third.waitForPrevious, "a job over other chunks does not wait");
         passed++;
     }
 

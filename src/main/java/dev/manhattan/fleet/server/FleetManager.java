@@ -581,6 +581,13 @@ public final class FleetManager {
         if (job.chunks.isEmpty()) {
             job.status = JobStatus.DONE;
         }
+        // The same chunks in two running jobs: their bots take each other's chunks and do the work twice (B2 Los2,
+        // 2026-12-09: job_204 and job_205, one project submitted twice). The new one waits for the old one.
+        FleetJob overlap = job.status == JobStatus.ACTIVE ? overlappingJob(job) : null;
+        if (overlap != null) {
+            job.waitForPrevious = true;
+            job.statusReason = "covers the same chunks as " + overlap.jobId + ": waits until it is finished";
+        }
         jobs.put(job.jobId, job);
         unsavedProjects.add(job);
         dirty = true;
@@ -874,6 +881,18 @@ public final class FleetManager {
     }
 
     /** The first job above {@code job} in the queue that is not finished yet, or null. */
+    /** An unfinished job in the same dimension with any of {@code job}'s chunk keys, or null. */
+    FleetJob overlappingJob(FleetJob job) {
+        for (FleetJob j : jobs.values()) {
+            if (j == job || (j.status != JobStatus.ACTIVE && j.status != JobStatus.PAUSED)) continue;
+            if (!j.dimension.equals(job.dimension)) continue;
+            for (String key : job.chunks.keySet()) {
+                if (j.chunks.containsKey(key)) return j;
+            }
+        }
+        return null;
+    }
+
     private FleetJob unfinishedBefore(FleetJob job) {
         for (FleetJob j : orderedJobs()) {
             if (j == job) return null;
@@ -1258,14 +1277,35 @@ public final class FleetManager {
         // 2026-12-09: bots handed 16 such chunks back in 0 s each from 200 blocks away and failed them in minutes).
         // The same wet count again uses no retry and waits wetCooldownSeconds; after WET_LIMIT such looks the chunk
         // fails at once with a reason that says what a person has to do.
-        boolean wet = !unreached && !supplyShort && outcome == ChunkState.DEFERRED && isWetLeftover(reason);
-        boolean wetRepeat = wet && reason.equals(ce.reason);
+        // A plain "N left" coming back with the same N is the same: the bots cannot get at those blocks (B2 Los2,
+        // 2026-12-09: one water cell on a tunnel fill's edge and one wall block failed their chunks as "1 left").
+        boolean countLeft = !unreached && !supplyShort && outcome == ChunkState.DEFERRED && isCountLeftover(reason);
+        boolean wet = !unreached && !supplyShort && outcome == ChunkState.DEFERRED && (isWetLeftover(reason) || countLeft);
+        boolean wetRepeat = wet && sameLeftover(reason, ce.reason);
         boolean wetGiveUp = wetRepeat && ce.wetUnchanged >= WET_LIMIT;
+        // A bot that hands back chunk after chunk without doing anything on any of them is stuck, not the chunks
+        // (2026-12-09: a bot in a pit at 2626, 57, 1256 handed back ten West Trench chunks, every block "could not
+        // get at", one retry each). From the second such chunk in a row on, the hand-back uses no retry.
+        BotRecord hander = bots.get(botUuid);
+        boolean nothingDone = outcome == ChunkState.DEFERRED && isNothingDone(reason);
+        boolean botStuck = false;
+        if (hander != null) {
+            hander.nothingDoneStreak = nothingDone ? hander.nothingDoneStreak + 1 : 0;
+            botStuck = nothingDone && !unreached && !supplyShort && !wetRepeat
+                    && hander.nothingDoneStreak >= STUCK_STREAK && ce.unreached < config.maxChunkRetries * UNREACHED_LIMIT;
+        }
         if (!wet) ce.wetUnchanged = 0;
-        if (wetGiveUp) {
+        if (botStuck) {
+            ce.unreached++;
+            reason = reason + " - " + hander.name + " did nothing on " + hander.nothingDoneStreak
+                    + " chunks in a row: the bot is stuck at " + hander.x + ", " + hander.y + ", " + hander.z;
+        } else if (wetGiveUp) {
             outcome = ChunkState.FAILED;
-            reason = reason + " - unchanged after " + (WET_LIMIT + 1) + " looks: fill or wall off that water"
-                    + " (or move the area's edge), then retry the failed chunks";
+            reason = reason + (isWetLeftover(reason)
+                    ? " - unchanged after " + (WET_LIMIT + 1) + " looks: fill or wall off that water"
+                            + " (or move the area's edge), then retry the failed chunks"
+                    : " - unchanged after " + (WET_LIMIT + 1) + " looks: the bots cannot get at these blocks;"
+                            + " do them by hand (or move the area's edge), then retry the failed chunks");
         } else if (wetRepeat) {
             ce.wetUnchanged++;
         } else if (wet) {
@@ -1328,6 +1368,32 @@ public final class FleetManager {
     /** True for a bot's "N left next to water or lava ..." hand-back. */
     static boolean isWetLeftover(String reason) {
         return reason != null && reason.contains("left next to water or lava");
+    }
+
+    /** Hand-backs in a row with nothing done after which a bot counts as stuck (its hand-backs use no retry). */
+    static final int STUCK_STREAK = 2;
+
+    private static final java.util.regex.Pattern COUNT_LEFT =
+            java.util.regex.Pattern.compile("^(?:nothing done: )?\\d+ left(?: after verification)?(?: \\(and \\d+ next to water or lava\\))?$");
+
+    /** True for a plain "N left" hand-back (also "nothing done: N left", "... (and M next to water or lava)"). */
+    static boolean isCountLeftover(String reason) {
+        return reason != null && COUNT_LEFT.matcher(reason).matches();
+    }
+
+    /** True for a hand-back whose run lowered nothing the chunk had left (client 2.35.3+). */
+    static boolean isNothingDone(String reason) {
+        return reason != null && reason.startsWith("nothing done: ");
+    }
+
+    /** The same leftover as last time, whether or not either run did anything. */
+    static boolean sameLeftover(String reason, String previous) {
+        if (reason == null || previous == null) return false;
+        return stripNothingDone(reason).equals(stripNothingDone(previous));
+    }
+
+    private static String stripNothingDone(String r) {
+        return r.startsWith("nothing done: ") ? r.substring("nothing done: ".length()) : r;
     }
 
     /** True for a bot's "supplies short: ..." hand-back (its base ran out of materials, not the chunk's fault). */

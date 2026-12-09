@@ -307,6 +307,11 @@ public final class FleetServerMod implements ModInitializer {
                 FleetJob job = manager.submitJob(projectId, projectName, projectJson, jobDim,
                         assignment, chunks, bedPool, name, recording);
                 LOG.info("[Fleet] {} submitted {} '{}' ({} chunks).", name, job.jobId, job.projectName, job.chunks.size());
+                if (job.waitForPrevious && job.statusReason.startsWith("covers the same chunks")) {
+                    LOG.warn("[Fleet] {} {}", job.jobId, job.statusReason);
+                    player.sendSystemMessage(Component.literal("[Fleet] " + job.jobId + " " + job.statusReason
+                            + ". Cancel one of them if it was submitted twice by mistake."));
+                }
                 JsonObject ack = new JsonObject();
                 ack.addProperty("jobId", job.jobId);
                 ack.addProperty("chunkCount", job.chunks.size());

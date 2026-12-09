@@ -406,13 +406,13 @@ public final class FleetServerTest {
         clock.addAndGet(10_000L);
         WorkGrant g3 = fm.claimWork("u1", "minecraft:overworld", 32, 64, 0, g1.projectHash);
         assertTrue("clear/0,0,64".equals(g3.chunkKey), "DEFERRED chunk retries after cooldown");
-        fm.reportChunk("u1", job.jobId, g3.chunkKey, ChunkState.DEFERRED, "9 left");
+        fm.reportChunk("u1", job.jobId, g3.chunkKey, ChunkState.DEFERRED, "8 left"   /* changing counts: the same count again uses no retry */);
 
         // Advance 10s -> Try 3 (final retry) -> DEFERRED transitions to FAILED!
         clock.addAndGet(10_000L);
         WorkGrant g4 = fm.claimWork("u1", "minecraft:overworld", 0, 64, 0, g1.projectHash);
         assertTrue("clear/0,0,64".equals(g4.chunkKey), "Third and final attempt on DEFERRED chunk");
-        fm.reportChunk("u1", job.jobId, g4.chunkKey, ChunkState.DEFERRED, "9 left");
+        fm.reportChunk("u1", job.jobId, g4.chunkKey, ChunkState.DEFERRED, "7 left");
         assertTrue(job.chunks.get("clear/0,0,64").state == ChunkState.FAILED,
                 "Chunk must transition to FAILED once maxChunkRetries is reached");
 

@@ -241,6 +241,8 @@ public final class FleetModels {
         public int recordingElapsedSec;
         /** Job this bot was assigned to by an editor: it works only there until the job ends or it is unpinned. */
         public String pinnedJobId;
+        /** Chunks in a row this bot handed back with nothing done (not saved: a restart starts over). */
+        public transient int nothingDoneStreak;
         /** What the bot does right now, as its client describes it ("clear_area 7/56", "restocking", ...). */
         public String step = "";
         /** Why the last claim found no work for this bot (empty while it works). */
