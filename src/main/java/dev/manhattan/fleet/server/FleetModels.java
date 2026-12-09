@@ -140,6 +140,8 @@ public final class FleetModels {
         public int unreached;
         /** Hand-backs because the bot's base ran out of materials ("supplies short: ..."); they use no retry either. */
         public int supplyShort;
+        /** Hand-backs that found the same blocks still left next to water as the last one; they use no retry. */
+        public int wetUnchanged;
         public String reason;
         /** Raised on every grant; a report or lease renewal must name the current epoch. */
         public long leaseEpoch;

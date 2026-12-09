@@ -619,6 +619,7 @@ public final class FleetManager {
             resetChunk(ce, ChunkState.PENDING);
             ce.tries = 0;
             ce.supplyShort = 0;
+            ce.wetUnchanged = 0;
             n++;
         }
         if (n > 0 && (job.status == JobStatus.DONE || job.status == JobStatus.INCOMPLETE)) {
@@ -1253,7 +1254,24 @@ public final class FleetManager {
         // chunks): the chunk waits for the chests to be refilled, up to SUPPLY_LIMIT x the retries.
         boolean supplyShort = !unreached && outcome == ChunkState.DEFERRED && isSupplyShort(reason)
                 && ce.supplyShort < config.maxChunkRetries * SUPPLY_LIMIT;
-        if (supplyShort) {
+        // A chunk whose only leftovers touch water outside anything the fleet fills never changes by itself (B2 Los2,
+        // 2026-12-09: bots handed 16 such chunks back in 0 s each from 200 blocks away and failed them in minutes).
+        // The same wet count again uses no retry and waits wetCooldownSeconds; after WET_LIMIT such looks the chunk
+        // fails at once with a reason that says what a person has to do.
+        boolean wet = !unreached && !supplyShort && outcome == ChunkState.DEFERRED && isWetLeftover(reason);
+        boolean wetRepeat = wet && reason.equals(ce.reason);
+        boolean wetGiveUp = wetRepeat && ce.wetUnchanged >= WET_LIMIT;
+        if (!wet) ce.wetUnchanged = 0;
+        if (wetGiveUp) {
+            outcome = ChunkState.FAILED;
+            reason = reason + " - unchanged after " + (WET_LIMIT + 1) + " looks: fill or wall off that water"
+                    + " (or move the area's edge), then retry the failed chunks";
+        } else if (wetRepeat) {
+            ce.wetUnchanged++;
+        } else if (wet) {
+            ce.wetUnchanged = 0;
+            ce.tries++;
+        } else if (supplyShort) {
             ce.supplyShort++;
         } else if (unreached) {
             ce.unreached++;
@@ -1284,7 +1302,8 @@ public final class FleetManager {
         } else {
             clearChunkOwner(job, ce, ChunkState.DEFERRED);
             ce.nextRetryAtMs = clockMs.getAsLong()
-                    + (supplyShort ? config.supplyCooldownSeconds : config.deferCooldownSeconds) * 1000L;
+                    + (supplyShort ? config.supplyCooldownSeconds
+                        : wetRepeat ? config.wetCooldownSeconds : config.deferCooldownSeconds) * 1000L;
         }
 
         BotRecord bot = bots.get(botUuid);
@@ -1302,6 +1321,14 @@ public final class FleetManager {
     static final int UNREACHED_LIMIT = 3;
     /** Supply hand-backs that use no retry: this many times the retry limit (with the long cooldown, hours). */
     static final int SUPPLY_LIMIT = 4;
+
+    /** Unchanged wet hand-backs that use no retry before the chunk fails with a "needs a person" reason. */
+    static final int WET_LIMIT = 2;
+
+    /** True for a bot's "N left next to water or lava ..." hand-back. */
+    static boolean isWetLeftover(String reason) {
+        return reason != null && reason.contains("left next to water or lava");
+    }
 
     /** True for a bot's "supplies short: ..." hand-back (its base ran out of materials, not the chunk's fault). */
     static boolean isSupplyShort(String reason) {

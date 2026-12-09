@@ -38,6 +38,7 @@ final class FleetReliabilityTest {
         testFailureRecordKeepsAttempts();
         testUnreachedUsesNoRetry();
         testSupplyShortUsesNoRetry();
+        testUnchangedWetLeftoverUsesNoRetry();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -156,6 +157,37 @@ final class FleetReliabilityTest {
     }
 
     /** B2 Los2 (2026-12-08): empty dirt chests failed fill chunks; a supply hand-back waits instead. */
+    private static void testUnchangedWetLeftoverUsesNoRetry() {
+        AtomicLong clock = new AtomicLong(16_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A");
+        String wet16 = "16 left next to water or lava (fill the water, then retry the failed chunks)";
+        ChunkEntry ce = null;
+        String[] reasons = {"20 left next to water or lava (fill the water, then retry the failed chunks)", wet16, wet16, wet16};
+        for (int i = 0; i < reasons.length; i++) {
+            clock.addAndGet(31 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "wet claim " + i);
+            ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            check(fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, reasons[i], w.leaseEpoch, "w" + i, null).accepted(), "wet report " + i);
+            if (i == 2) {
+                check(ce.tries == 2 && ce.wetUnchanged == 1 && ce.state == ChunkState.DEFERRED,
+                        "same wet count again uses no retry: tries " + ce.tries + " unchanged " + ce.wetUnchanged + " " + ce.state);
+                clock.addAndGet(60_000L);
+                check(fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null).idle, "an unchanged wet chunk waits");
+            }
+        }
+        // 20 -> 16 (progress) -> 16 -> 16: still one free look under WET_LIMIT 2, so open
+        check(ce.state == ChunkState.DEFERRED && ce.tries == 2 && ce.wetUnchanged == 2,
+                "two unchanged looks are free: " + ce.state + " tries " + ce.tries + " unchanged " + ce.wetUnchanged);
+        clock.addAndGet(31 * 60_000L);
+        WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+        fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED, wet16, w.leaseEpoch, "w9", null);
+        check(ce.state == ChunkState.FAILED && ce.reason.contains("unchanged after 3 looks"),
+                "then it fails with a reason for a person: " + ce.state + " " + ce.reason);
+        check(fm.retryFailedChunks(w.jobId) == 1 && ce.wetUnchanged == 0, "retry resets the count");
+        passed++;
+    }
+
     private static void testSupplyShortUsesNoRetry() {
         AtomicLong clock = new AtomicLong(15_000_000L);
         FleetManager fm = oneJob(clock, 1, "A");
