@@ -618,6 +618,7 @@ public final class FleetManager {
             if (ce.state != ChunkState.FAILED) continue;
             resetChunk(ce, ChunkState.PENDING);
             ce.tries = 0;
+            ce.supplyShort = 0;
             n++;
         }
         if (n > 0 && (job.status == JobStatus.DONE || job.status == JobStatus.INCOMPLETE)) {
@@ -1248,7 +1249,13 @@ public final class FleetManager {
         // retry, up to UNREACHED_LIMIT x the retries, so a chunk no bot can get to still ends.
         boolean unreached = outcome == ChunkState.DEFERRED && isUnreached(ce, reason, ctx)
                 && ce.unreached < config.maxChunkRetries * UNREACHED_LIMIT;
-        if (unreached) {
+        // Neither does a bot whose base ran out of materials (B2 Los2, 2026-12-08: empty dirt chests failed eight fill
+        // chunks): the chunk waits for the chests to be refilled, up to SUPPLY_LIMIT x the retries.
+        boolean supplyShort = !unreached && outcome == ChunkState.DEFERRED && isSupplyShort(reason)
+                && ce.supplyShort < config.maxChunkRetries * SUPPLY_LIMIT;
+        if (supplyShort) {
+            ce.supplyShort++;
+        } else if (unreached) {
             ce.unreached++;
             if (reason != null && !reason.startsWith("could not reach")) {
                 reason = "could not reach the chunk (" + reason + ", bot " + Math.round(Math.sqrt(
@@ -1276,7 +1283,8 @@ public final class FleetManager {
             attempt.outcome = ChunkState.FAILED.name();
         } else {
             clearChunkOwner(job, ce, ChunkState.DEFERRED);
-            ce.nextRetryAtMs = clockMs.getAsLong() + config.deferCooldownSeconds * 1000L;
+            ce.nextRetryAtMs = clockMs.getAsLong()
+                    + (supplyShort ? config.supplyCooldownSeconds : config.deferCooldownSeconds) * 1000L;
         }
 
         BotRecord bot = bots.get(botUuid);
@@ -1292,6 +1300,13 @@ public final class FleetManager {
 
     /** Hand-backs that use no retry: this many times the retry limit, then they count again. */
     static final int UNREACHED_LIMIT = 3;
+    /** Supply hand-backs that use no retry: this many times the retry limit (with the long cooldown, hours). */
+    static final int SUPPLY_LIMIT = 4;
+
+    /** True for a bot's "supplies short: ..." hand-back (its base ran out of materials, not the chunk's fault). */
+    static boolean isSupplyShort(String reason) {
+        return reason != null && reason.startsWith("supplies short");
+    }
     /** A bot this far from a chunk's centre did not get there (its chunk-load range is far smaller). */
     static final double UNREACHED_DISTANCE = 96.0;
 

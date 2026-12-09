@@ -138,6 +138,8 @@ public final class FleetModels {
         public int tries;
         /** Hand-backs from bots that never got near the chunk; they use no retry (up to a cap, see FleetManager). */
         public int unreached;
+        /** Hand-backs because the bot's base ran out of materials ("supplies short: ..."); they use no retry either. */
+        public int supplyShort;
         public String reason;
         /** Raised on every grant; a report or lease renewal must name the current epoch. */
         public long leaseEpoch;

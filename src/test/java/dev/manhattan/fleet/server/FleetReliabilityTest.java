@@ -37,6 +37,7 @@ final class FleetReliabilityTest {
         testClaimThroughputWithManyBotsAndChunks();
         testFailureRecordKeepsAttempts();
         testUnreachedUsesNoRetry();
+        testSupplyShortUsesNoRetry();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -154,6 +155,37 @@ final class FleetReliabilityTest {
         check(ce.state == ChunkState.FAILED, "an unreachable chunk still ends: " + ce.state + " unreached " + ce.unreached);
     }
 
+    /** B2 Los2 (2026-12-08): empty dirt chests failed fill chunks; a supply hand-back waits instead. */
+    private static void testSupplyShortUsesNoRetry() {
+        AtomicLong clock = new AtomicLong(15_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A");
+        ChunkEntry ce = null;
+        for (int i = 0; i < 3; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant w = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "claim " + i);
+            ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            check(fm.reportChunk("u0", w.jobId, w.chunkKey, ChunkState.DEFERRED,
+                    "supplies short: The chest at 3460, 64, 1068 has no dirt.", w.leaseEpoch, "s" + i, null).accepted(), "report " + i);
+        }
+        check(ce.tries == 0 && ce.supplyShort == 3, "supply hand-backs use no retry: tries " + ce.tries + " short " + ce.supplyShort);
+        check(ce.state == ChunkState.DEFERRED, "still open: " + ce.state);
+        check("SUPPLIES".equals(ce.attempts.get(0).category), "category SUPPLIES: " + ce.attempts.get(0).category);
+        // the long cooldown: not handed out again a minute later
+        clock.addAndGet(60_000L);
+        check(fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null).idle, "waits for the chests to be refilled");
+
+        // capped, so a base that never gets refilled still ends the chunk
+        for (int i = 0; i < 60 && ce.state != ChunkState.FAILED; i++) {
+            clock.addAndGet(10 * 60_000L);
+            WorkGrant x = fm.claimWork("u0", "minecraft:overworld", 0, 64, 0, null);
+            if (x.idle) continue;
+            fm.reportChunk("u0", x.jobId, x.chunkKey, ChunkState.DEFERRED, "supplies short: no dirt", x.leaseEpoch, "c" + i, null);
+        }
+        check(ce.state == ChunkState.FAILED, "a never-refilled base still ends: " + ce.state + " short " + ce.supplyShort);
+        passed++;
+    }
+
     private static void testFailureRecordKeepsAttempts() {
         AtomicLong clock = new AtomicLong(13_000_000L);
         FleetManager fm = oneJob(clock, 1, "A");
@@ -230,6 +262,8 @@ final class FleetReliabilityTest {
                 {"All 8 configured beds are missing", "DEATH"},
                 {"Job job_184 cancelled by rablco", "EDITOR"},
                 {"lease expired: A went offline and did not come back in time", "LEASE_LOST"},
+                {"supplies short: The chest at 3460, 64, 1068 has no dirt.", "SUPPLIES"},
+                {"101 left next to water or lava (fill the water, then retry the failed chunks)", "LEFT_OVER"},
                 {"", "OTHER"},
                 {"repair the stairs", "OTHER"},
         };
@@ -238,6 +272,8 @@ final class FleetReliabilityTest {
             check(got.name().equals(c[1]), "'" + c[0] + "' -> " + got + ", want " + c[1]);
         }
         check(FailureCategory.classify("no progress for 10 min", "Emergency escape") == FailureCategory.EMERGENCY, "step counts");
+        check(FailureCategory.classify("23 left", "B2 Los2 - Bundesstrasse Tunnel - fill water") == FailureCategory.LEFT_OVER,
+                "a water task's name is no emergency");
         passed++;
     }
 

@@ -48,8 +48,16 @@ public enum FailureCategory {
         String st = step == null ? "" : step.toLowerCase(Locale.ROOT);
         String all = r + " | " + st;
         if (r.startsWith("could not reach")) return UNREACHED;
+        if (r.startsWith("supplies short")) return SUPPLIES;
         if (r.contains("stuck at") || r.contains("bot is stuck")) return BOT_STUCK;
-        if (containsAny(all, "emergency", "escape", "drown", "lava", "water") || all.matches("(?s).*\\bair\\b.*")) return EMERGENCY;
+        // the step names the task ("... - fill water"): only words for a real emergency count there, else every
+        // problem of a water task was one (B2 Los2, 2026-12-08: empty chests and left-over blocks all said EMERGENCY)
+        boolean leftNextToWater = r.contains("next to water or lava");
+        if (containsAny(st, "emergency", "escape", "drown")
+                || (!leftNextToWater && (containsAny(r, "emergency", "escape", "drown", "lava", "water")
+                        || r.matches("(?s).*\\bair\\b.*")))) {
+            return EMERGENCY;
+        }
         if (containsAny(all, "(paused)", "pausing", "| paused")) return QUEUE_PAUSED;
         if (containsAny(r, "safety halt", "halting", "halted")) return SAFETY_HALT;
         if (containsAny(r, "lease expired", "did not come back", "went offline", "disconnected")) return LEASE_LOST;

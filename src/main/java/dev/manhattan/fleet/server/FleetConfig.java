@@ -32,6 +32,8 @@ public final class FleetConfig {
     public int sleepTimeoutSeconds = 60;
     public int maxChunkRetries = 3;
     public int deferCooldownSeconds = 10;
+    /** A chunk handed back because the base ran out of materials waits this long: the chests have to be refilled. */
+    public int supplyCooldownSeconds = 300;
     public int recordingFailureCooldownSeconds = 60;
     /** Offers the optional Westside companion (shift-to-grid, recipe list) to Manhattan clients. */
     public boolean westsideEnabled = true;
@@ -46,6 +48,7 @@ public final class FleetConfig {
         if (sleepTimeoutSeconds < 15) sleepTimeoutSeconds = 60;
         if (maxChunkRetries < 1) maxChunkRetries = 3;
         if (deferCooldownSeconds < 0) deferCooldownSeconds = 0;
+        if (supplyCooldownSeconds < 0) supplyCooldownSeconds = 0;
         if (recordingFailureCooldownSeconds < 5) recordingFailureCooldownSeconds = 60;
     }
 
