@@ -42,6 +42,7 @@ final class FleetReliabilityTest {
         testUnchangedCountLeftoverUsesNoRetry();
         testStuckBotUsesNoRetry();
         testOverlappingJobWaits();
+        testDigDownToWaterReopensFill();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -157,6 +158,81 @@ final class FleetReliabilityTest {
             fm.reportChunk("u0", x.jobId, x.chunkKey, ChunkState.DEFERRED, reasons[1], x.leaseEpoch, "c" + i, far);
         }
         check(ce.state == ChunkState.FAILED, "an unreachable chunk still ends: " + ce.state + " unreached " + ce.unreached);
+    }
+
+    /**
+     * U1 East Airport (2026-12-10): fill chunks failed with their water buried under rock; the dig then dug down to
+     * it and stopped "next to water". The fill chunks over it open again, the dig's hand-back uses no retry, and the
+     * dig waits for them (spatial gate). Bounded: after REOPEN_LIMIT openings the dig counts its tries as usual.
+     */
+    private static void testDigDownToWaterReopensFill() {
+        AtomicLong clock = new AtomicLong(18_000_000L);
+        FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
+        fm.registerBot("u0", "A", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 4;
+        p.maxDistance = 0;
+        String proj = """
+                {"chunkSize":16,"tasks":[
+                  {"id":"fill","kind":"fill_water"},
+                  {"id":"dig","kind":"clear_area"}
+                ]}""";
+        List<ChunkSpec> chunks = List.of(
+                new ChunkSpec("fill/2427,1249", 0, 0, 2434, 1256),
+                new ChunkSpec("fill/2491,1249", 4, 0, 2498, 1256),   // other columns: left alone
+                new ChunkSpec("dig/2428,1250,49", 0, 0, 2435, 1257));
+        FleetJob job = fm.submitJob("p", "U1", proj, "minecraft:overworld", p, chunks, List.of(), "Admin");
+        ChunkEntry fill = job.chunks.get("fill/2427,1249");
+        ChunkEntry far = job.chunks.get("fill/2491,1249");
+        ChunkEntry dig = job.chunks.get("dig/2428,1250,49");
+        check(FleetManager.mentionsWater("5 left (and 113 next to water or lava)")
+                && FleetManager.mentionsWater("12 left next to water or lava (fill the water, then retry the failed chunks)")
+                && !FleetManager.mentionsWater("3 left"), "water pattern");
+        check(Arrays.equals(FleetManager.originOf("dig/2428,1250,49"), new int[] {2428, 1250})
+                && FleetManager.originOf("dig/x") == null, "chunk origin");
+
+        // the fills end (failed: water under rock; done) before the dig may start
+        WorkGrant f1 = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+        fm.reportChunk("u0", job.jobId, f1.chunkKey, ChunkState.FAILED, "nothing done: 2 left", f1.leaseEpoch, "f1", null);
+        WorkGrant f2 = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+        fm.reportChunk("u0", job.jobId, f2.chunkKey, ChunkState.DONE, "", f2.leaseEpoch, "f2", null);
+        check(fill.state == ChunkState.FAILED && far.state == ChunkState.DONE, "fills settled: " + fill.state + " " + far.state);
+
+        String wet = "12 left next to water or lava (fill the water, then retry the failed chunks)";
+        WorkGrant d = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+        check("dig/2428,1250,49".equals(d.chunkKey), "the dig runs once the fills are settled: " + d.chunkKey);
+        fm.reportChunk("u0", job.jobId, d.chunkKey, ChunkState.DEFERRED, wet, d.leaseEpoch, "d1", null);
+        check(fill.state == ChunkState.PENDING && fill.tries == 0 && fill.reopenedByDig == 1 && fill.reason.contains("dig/2428,1250,49"),
+                "the fill over the dug ground opens again: " + fill.state + " " + fill.reason);
+        check(far.state == ChunkState.DONE && far.reopenedByDig == 0, "a fill elsewhere stays done");
+        check(dig.tries == 0 && dig.state == ChunkState.DEFERRED && dig.reason.contains("another go"),
+                "the dig's hand-back uses no retry: " + dig.tries + " " + dig.reason);
+        check(job.status == JobStatus.ACTIVE, "job still active");
+
+        // the fill comes first again; the dig waits for it
+        clock.addAndGet(31 * 60_000L);
+        WorkGrant f3 = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+        check("fill/2427,1249".equals(f3.chunkKey), "the reopened fill is handed out first: " + f3.chunkKey);
+        fm.reportChunk("u0", job.jobId, f3.chunkKey, ChunkState.DONE, "", f3.leaseEpoch, "f3", null);
+
+        // the same wet count again opens nothing (nothing changed) and counts as an unchanged look
+        WorkGrant d2 = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+        fm.reportChunk("u0", job.jobId, d2.chunkKey, ChunkState.DEFERRED, wet, d2.leaseEpoch, "d2", null);
+        check(fill.state == ChunkState.DONE && dig.wetUnchanged == 1, "same leftover: no reopen, " + fill.state + " " + dig.wetUnchanged);
+
+        // progress: opens again, up to REOPEN_LIMIT; then the dig's hand-backs count tries as usual
+        for (int i = 0; i < 4; i++) {
+            clock.addAndGet(31 * 60_000L);
+            WorkGrant g = fm.claimWork("u0", "minecraft:overworld", 2434, 64, 1256, null);
+            if (g.idle) continue;
+            String r = g.chunkKey.startsWith("fill/") ? "" : (10 - i) + " left next to water or lava (fill the water, then retry the failed chunks)";
+            fm.reportChunk("u0", job.jobId, g.chunkKey, g.chunkKey.startsWith("fill/") ? ChunkState.DONE : ChunkState.DEFERRED,
+                    r, g.leaseEpoch, "g" + i, null);
+        }
+        check(fill.reopenedByDig == FleetManager.REOPEN_LIMIT, "reopened at most REOPEN_LIMIT times: " + fill.reopenedByDig);
+        check(dig.tries >= 1, "after the limit the dig counts its tries again: " + dig.tries);
+        check(fm.retryFailedChunks(job.jobId) >= 0, "retry ok");
+        passed++;
     }
 
     /** B2 Los2 (2026-12-08): empty dirt chests failed fill chunks; a supply hand-back waits instead. */
