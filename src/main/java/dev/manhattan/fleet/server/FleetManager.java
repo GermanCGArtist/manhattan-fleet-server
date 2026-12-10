@@ -627,6 +627,7 @@ public final class FleetManager {
             ce.tries = 0;
             ce.supplyShort = 0;
             ce.wetUnchanged = 0;
+            ce.reopenedByDig = 0;
             n++;
         }
         if (n > 0 && (job.status == JobStatus.DONE || job.status == JobStatus.INCOMPLETE)) {
@@ -1295,6 +1296,13 @@ public final class FleetManager {
                     && hander.nothingDoneStreak >= STUCK_STREAK && ce.unreached < config.maxChunkRetries * UNREACHED_LIMIT;
         }
         if (!wet) ce.wetUnchanged = 0;
+        // A dig that stopped next to water has just opened up ground that the water fill over the same columns could
+        // not get at before (U1 East Airport, 2026-12-10: 28 fill chunks failed "unchanged after 3 looks" with their
+        // water 10 blocks under rock; the dig at y 49 then dug down to it and stopped "next to water", and nothing
+        // ever filled it). The fill chunks over it get another go, and this hand-back uses no retry: the spatial gate
+        // keeps the dig chunk back until they are through.
+        int reopened = !wetRepeat && !botStuck && outcome == ChunkState.DEFERRED && mentionsWater(reason)
+                ? reopenFillsUnder(job, ce, reason) : 0;
         if (botStuck) {
             ce.unreached++;
             reason = reason + " - " + hander.name + " did nothing on " + hander.nothingDoneStreak
@@ -1308,6 +1316,9 @@ public final class FleetManager {
                             + " do them by hand (or move the area's edge), then retry the failed chunks");
         } else if (wetRepeat) {
             ce.wetUnchanged++;
+        } else if (reopened > 0) {
+            ce.wetUnchanged = 0;
+            reason = reason + REOPEN_NOTE + reopened + " chunk(s) over it first";
         } else if (wet) {
             ce.wetUnchanged = 0;
             ce.tries++;
@@ -1357,6 +1368,68 @@ public final class FleetManager {
         return ReportResult.ok();
     }
 
+    /** Added to a dig's hand-back that opened fill chunks again (left out when comparing leftovers). */
+    private static final String REOPEN_NOTE = " - the water fill gets another go at ";
+
+    /** Times a dig may open one water-fill chunk again; after that its hand-backs count as usual. */
+    static final int REOPEN_LIMIT = 2;
+
+    /** The hand-back says blocks were left because of water beside them. */
+    static boolean mentionsWater(String reason) {
+        return reason != null && reason.contains("next to water");
+    }
+
+    /**
+     * Opens the water-fill chunks of the job whose columns overlap {@code dug} again (each at most
+     * {@link #REOPEN_LIMIT} times): failed or done ones go back to PENDING, waiting ones may be tried at once.
+     * Returns how many it opened. Only a chunk of a task that is not itself a water fill opens any.
+     */
+    int reopenFillsUnder(FleetJob job, ChunkEntry dug, String why) {
+        ProjectMeta meta = projectMetaFor(job);
+        if (isFillTask(meta, taskIdOf(dug.chunkKey))) return 0;
+        int[] at = originOf(dug.chunkKey);
+        if (at == null) return 0;
+        int size = meta.chunkSize();
+        int n = 0;
+        for (ChunkEntry f : job.chunks.values()) {
+            if (f == dug || f.reopenedByDig >= REOPEN_LIMIT || !isFillTask(meta, taskIdOf(f.chunkKey))) continue;
+            if (f.state == ChunkState.CLAIMED || f.state == ChunkState.DISCONNECTED_GRACE || f.state == ChunkState.PENDING) continue;
+            int[] o = originOf(f.chunkKey);
+            if (o == null || Math.abs(o[0] - at[0]) >= size || Math.abs(o[1] - at[1]) >= size) continue;
+            ChunkState was = f.state;
+            resetChunk(f, was == ChunkState.DEFERRED ? ChunkState.DEFERRED : ChunkState.PENDING);
+            f.tries = 0;
+            f.wetUnchanged = 0;
+            f.doneCount = 0;
+            f.doneBy = null;
+            f.reopenedByDig++;
+            f.reason = "opened again: " + dug.chunkKey + " dug down to water here (" + clip(why, 80) + ")";
+            Attempt a = recordAttempt(f, "server", "REOPENED", f.reason, null);
+            a.category = "";
+            a.startMs = a.endMs;
+            n++;
+        }
+        return n;
+    }
+
+    private static boolean isFillTask(ProjectMeta meta, String taskId) {
+        TaskMeta m = meta.tasks().get(taskId);
+        return m != null && m.kind() != null && m.kind().equalsIgnoreCase("fill_water");
+    }
+
+    /** The x, z a chunk key starts at ("task/x,z" or "task/x,z,y"), or null. */
+    static int[] originOf(String chunkKey) {
+        if (chunkKey == null) return null;
+        String coords = chunkKey.substring(chunkKey.indexOf('/') + 1);
+        String[] parts = coords.split(",");
+        if (parts.length < 2) return null;
+        try {
+            return new int[] {Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim())};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     /** Hand-backs that use no retry: this many times the retry limit, then they count again. */
     static final int UNREACHED_LIMIT = 3;
     /** Supply hand-backs that use no retry: this many times the retry limit (with the long cooldown, hours). */
@@ -1393,6 +1466,8 @@ public final class FleetManager {
     }
 
     private static String stripNothingDone(String r) {
+        int note = r.indexOf(REOPEN_NOTE);
+        if (note >= 0) r = r.substring(0, note);
         return r.startsWith("nothing done: ") ? r.substring("nothing done: ".length()) : r;
     }
 
