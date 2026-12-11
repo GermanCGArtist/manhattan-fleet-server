@@ -1459,15 +1459,32 @@ public final class FleetManager {
         return reason != null && reason.startsWith("nothing done: ");
     }
 
-    /** The same leftover as last time, whether or not either run did anything. */
+    /**
+     * The same leftover as last time, whether or not either run did anything. A bot does not always manage to count
+     * the blocks next to water (B2 Los2, 2026-12-11: tunnel/3369 came back as "1 left" and "nothing done: 1 left (and
+     * 10 next to water or lava)" by turns, so every other look used a retry and the chunk failed on "max retries"
+     * instead of the reason that says a person has to do it): when only one of the two names them, the rest decides.
+     * What the server added to the last reason (max retries, unchanged after, reopened fills) does not count either.
+     */
     static boolean sameLeftover(String reason, String previous) {
         if (reason == null || previous == null) return false;
-        return stripNothingDone(reason).equals(stripNothingDone(previous));
+        String a = stripNothingDone(reason), b = stripNothingDone(previous);
+        if (a.equals(b)) return true;
+        java.util.regex.Matcher ma = WET_TAIL.matcher(a), mb = WET_TAIL.matcher(b);
+        boolean wa = ma.find(), wb = mb.find();
+        if (wa && wb) return false;   // both counted the wet blocks, and something differs
+        String ca = wa ? a.substring(0, ma.start()) : a, cb = wb ? b.substring(0, mb.start()) : b;
+        return !ca.isEmpty() && ca.equals(cb);
     }
+
+    private static final java.util.regex.Pattern WET_TAIL = java.util.regex.Pattern.compile(" \\(and \\d+ next to water or lava\\)$");
+    private static final java.util.regex.Pattern SERVER_TAIL =
+            java.util.regex.Pattern.compile("( - unchanged after .*| - \\S+ did nothing on .*| \\(max retries \\d+\\))$");
 
     private static String stripNothingDone(String r) {
         int note = r.indexOf(REOPEN_NOTE);
         if (note >= 0) r = r.substring(0, note);
+        r = SERVER_TAIL.matcher(r).replaceFirst("");
         return r.startsWith("nothing done: ") ? r.substring("nothing done: ".length()) : r;
     }
 

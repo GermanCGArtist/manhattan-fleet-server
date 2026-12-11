@@ -43,6 +43,7 @@ final class FleetReliabilityTest {
         testStuckBotUsesNoRetry();
         testOverlappingJobWaits();
         testDigDownToWaterReopensFill();
+        testLeftoverWithAndWithoutWetCountIsTheSame();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
             testChaosSimulation(seed, 8, 120);
@@ -232,6 +233,34 @@ final class FleetReliabilityTest {
         check(fill.reopenedByDig == FleetManager.REOPEN_LIMIT, "reopened at most REOPEN_LIMIT times: " + fill.reopenedByDig);
         check(dig.tries >= 1, "after the limit the dig counts its tries again: " + dig.tries);
         check(fm.retryFailedChunks(job.jobId) >= 0, "retry ok");
+        passed++;
+    }
+
+    /** B2 Los2 (2026-12-11): "1 left" and "1 left (and 10 next to water or lava)" by turns used a retry every other look. */
+    private static void testLeftoverWithAndWithoutWetCountIsTheSame() {
+        check(FleetManager.sameLeftover("1 left", "nothing done: 1 left (and 10 next to water or lava)")
+                && FleetManager.sameLeftover("nothing done: 1 left (and 10 next to water or lava)", "1 left (max retries 3)")
+                && FleetManager.sameLeftover("1 left", "1 left - unchanged after 3 looks: the bots cannot get at these blocks")
+                && !FleetManager.sameLeftover("1 left (and 9 next to water or lava)", "1 left (and 10 next to water or lava)")
+                && !FleetManager.sameLeftover("2 left", "1 left (and 10 next to water or lava)")
+                && !FleetManager.sameLeftover("1 left", "16 left next to water or lava (fill the water, then retry the failed chunks)"),
+                "leftover comparison");
+        AtomicLong clock = new AtomicLong(19_000_000L);
+        FleetManager fm = oneJob(clock, 1, "A", "B");
+        ChunkEntry ce = null;
+        // the hand-backs of b2_los2_tunnel/3369,1271,53 after the retry on 2026-12-11
+        String[] reasons = {"1 left", "1 left", "nothing done: 1 left (and 10 next to water or lava)", "1 left"};
+        for (int i = 0; i < reasons.length; i++) {
+            clock.addAndGet(31 * 60_000L);
+            String bot = "u" + (i % 2);
+            WorkGrant w = fm.claimWork(bot, "minecraft:overworld", 0, 64, 0, null);
+            check(!w.idle, "claim " + i);
+            ce = fm.jobsView().get(w.jobId).chunks.get(w.chunkKey);
+            fm.reportChunk(bot, w.jobId, w.chunkKey, ChunkState.DEFERRED, reasons[i], w.leaseEpoch, "m" + i, null);
+        }
+        check(ce.tries == 1, "only the first look uses a retry: " + ce.tries);
+        check(ce.state == ChunkState.FAILED && ce.reason.contains("cannot get at these blocks"),
+                "it fails with the reason for a person, not max retries: " + ce.state + " " + ce.reason);
         passed++;
     }
 
