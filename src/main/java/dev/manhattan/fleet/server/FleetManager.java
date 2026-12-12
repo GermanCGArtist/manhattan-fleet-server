@@ -628,6 +628,7 @@ public final class FleetManager {
             ce.supplyShort = 0;
             ce.wetUnchanged = 0;
             ce.reopenedByDig = 0;
+            ce.reopenedByFill = 0;
             n++;
         }
         if (n > 0 && (job.status == JobStatus.DONE || job.status == JobStatus.INCOMPLETE)) {
@@ -1362,6 +1363,10 @@ public final class FleetManager {
             bot.activeChunkKey = null;
         }
         if (outcome != ChunkState.DONE) emitFailure(job, ce, attempt);
+        // A water fill that placed blocks may have put them into a dig chunk that was already done: water that had
+        // flowed into the dug trench became dirt, and grass grew over it (U1 East Airport job_206, dig B22 job_210,
+        // 2026-12-12: dirt mounds in finished trenches whose chunks stayed DONE). Those dig chunks get another look.
+        if (outcome == ChunkState.DONE && !isAlreadyEmpty(reason)) reopenDigsUnder(job, ce);
 
         checkJobCompletion(job);
         dirty = true;
@@ -1410,6 +1415,65 @@ public final class FleetManager {
             n++;
         }
         return n;
+    }
+
+    /** Times a water fill may open one done dig chunk again; after that it stays done. */
+    static final int REVERIFY_LIMIT = 2;
+
+    /** A DONE report for a chunk that had nothing to do ("already empty"): it placed nothing anywhere. */
+    static boolean isAlreadyEmpty(String reason) {
+        return reason != null && reason.trim().startsWith("already empty");
+    }
+
+    /**
+     * After a water-fill chunk is done: the DONE dig ({@code clear_area}) chunks of the job whose columns overlap it
+     * go back to PENDING for another look (each at most {@link #REVERIFY_LIMIT} times), and the next bot there digs
+     * out what the fill put in. Returns how many it opened. Only a chunk of a water-fill task opens any.
+     */
+    int reopenDigsUnder(FleetJob job, ChunkEntry filled) {
+        ProjectMeta meta = projectMetaFor(job);
+        if (!isFillTask(meta, taskIdOf(filled.chunkKey))) return 0;
+        int[] at = originOf(filled.chunkKey);
+        if (at == null) return 0;
+        int size = meta.chunkSize();
+        int n = 0;
+        for (ChunkEntry d : job.chunks.values()) {
+            if (d == filled || d.state != ChunkState.DONE || d.reopenedByFill >= REVERIFY_LIMIT
+                    || !isDigTask(meta, taskIdOf(d.chunkKey))) continue;
+            int[] o = originOf(d.chunkKey);
+            if (o == null || Math.abs(o[0] - at[0]) >= size || Math.abs(o[1] - at[1]) >= size) continue;
+            resetChunk(d, ChunkState.PENDING);
+            d.tries = 0;
+            d.wetUnchanged = 0;
+            d.doneCount = 0;
+            d.doneBy = null;
+            d.leaseEpoch++;   // a late DONE for the old lease no longer counts
+            d.reopenedByFill++;
+            d.reason = "opened again: the water fill " + filled.chunkKey + " placed blocks over it";
+            Attempt a = recordAttempt(d, "server", "REOPENED", d.reason, null);
+            a.category = "";
+            a.startMs = a.endMs;
+            n++;
+        }
+        if (n > 0) dirty = true;
+        return n;
+    }
+
+    private static boolean isDigTask(ProjectMeta meta, String taskId) {
+        TaskMeta m = meta.tasks().get(taskId);
+        return m != null && m.kind() != null && m.kind().equalsIgnoreCase("clear_area");
+    }
+
+    /** DONE chunk keys of one task of the job (sent with each lease so every worker keeps out of them). */
+    static List<String> doneKeysOfTask(FleetJob job, String taskId) {
+        List<String> out = new ArrayList<>();
+        String prefix = taskId == null || taskId.isEmpty() ? null : taskId + "/";
+        for (ChunkEntry c : job.chunks.values()) {
+            if (c.state != ChunkState.DONE || c.chunkKey == null) continue;
+            if (prefix == null ? c.chunkKey.contains("/") : !c.chunkKey.startsWith(prefix)) continue;
+            out.add(c.chunkKey);
+        }
+        return out;
     }
 
     private static boolean isFillTask(ProjectMeta meta, String taskId) {
@@ -2304,6 +2368,7 @@ public final class FleetManager {
         grant.leaseExpiresAtMs = ce.leaseExpiresAtMs;
         grant.inheritedFromGrace = inheritedFromGrace;
         grant.leaseEpoch = ce.leaseEpoch;
+        grant.doneChunkKeys = doneKeysOfTask(job, taskIdOf(ce.chunkKey));
 
         dirty = true;
         return grant;

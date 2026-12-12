@@ -144,6 +144,8 @@ public final class FleetModels {
         public int wetUnchanged;
         /** Times a later dig over the same ground opened this water-fill chunk again (bounded, see FleetManager). */
         public int reopenedByDig;
+        /** Times a finished water fill over the same columns opened this done dig chunk again for another look. */
+        public int reopenedByFill;
         public String reason;
         /** Raised on every grant; a report or lease renewal must name the current epoch. */
         public long leaseEpoch;
@@ -275,6 +277,11 @@ public final class FleetModels {
         public long leaseEpoch;
         /** Echo of the {@code claimId} of the request this grant answers (null for a hand-off). */
         public String claimId;
+        /**
+         * Chunks of the leased chunk's task that are DONE (by any bot): the worker keeps its blocks out of them, so a
+         * bot that did not finish them does not bridge or pillar over a finished trench.
+         */
+        public List<String> doneChunkKeys = new ArrayList<>();
 
         public static WorkGrant idle() {
             WorkGrant g = new WorkGrant();

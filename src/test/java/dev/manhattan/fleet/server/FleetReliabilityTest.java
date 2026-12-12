@@ -43,6 +43,7 @@ final class FleetReliabilityTest {
         testStuckBotUsesNoRetry();
         testOverlappingJobWaits();
         testDigDownToWaterReopensFill();
+        testFillOverDoneDigReopensIt();
         testLeftoverWithAndWithoutWetCountIsTheSame();
         testFailureCategories();
         for (long seed = 1; seed <= 12; seed++) {
@@ -233,6 +234,70 @@ final class FleetReliabilityTest {
         check(fill.reopenedByDig == FleetManager.REOPEN_LIMIT, "reopened at most REOPEN_LIMIT times: " + fill.reopenedByDig);
         check(dig.tries >= 1, "after the limit the dig counts its tries again: " + dig.tries);
         check(fm.retryFailedChunks(job.jobId) >= 0, "retry ok");
+        passed++;
+    }
+
+    /**
+     * U1 East Airport job_206 / dig B22 job_210 (2026-12-12): a water fill that ran over a finished dig chunk turned
+     * the water in the trench into dirt, and the dig chunk stayed DONE. A fill that placed blocks opens the done dig
+     * chunks under it again (bounded); "already empty" opens nothing. Every lease names the task's DONE chunks.
+     */
+    private static void testFillOverDoneDigReopensIt() {
+        AtomicLong clock = new AtomicLong(20_000_000L);
+        FleetManager fm = new FleetManager(new FleetConfig(), clock::get);
+        fm.registerBot("u0", "A", ClientMode.WORKER, List.of(), null, "minecraft:overworld", 0, 64, 0);
+        AssignmentPolicy p = new AssignmentPolicy();
+        p.maxBots = 4;
+        p.maxDistance = 0;
+        String proj = """
+                {"chunkSize":16,"tasks":[
+                  {"id":"dig","kind":"CLEAR_AREA"},
+                  {"id":"fill","kind":"fill_water","waitForPrevious":true}
+                ]}""";
+        List<ChunkSpec> chunks = List.of(
+                new ChunkSpec("dig/1000,2000,49", 0, 0, 1007, 2007),
+                new ChunkSpec("dig/1160,2000,49", 10, 0, 1167, 2007),   // other columns: stays done
+                new ChunkSpec("fill/999,1999", 0, 0, 1006, 2006));
+        FleetJob job = fm.submitJob("p", "U1", proj, "minecraft:overworld", p, chunks, List.of(), "Admin");
+        ChunkEntry dig = job.chunks.get("dig/1000,2000,49");
+        ChunkEntry far = job.chunks.get("dig/1160,2000,49");
+        ChunkEntry fill = job.chunks.get("fill/999,1999");
+
+        WorkGrant d1 = fm.claimWork("u0", "minecraft:overworld", 1007, 64, 2007, null);
+        check(d1.doneChunkKeys.isEmpty(), "nothing done yet: " + d1.doneChunkKeys);
+        fm.reportChunk("u0", job.jobId, d1.chunkKey, ChunkState.DONE, "", d1.leaseEpoch, "d1", null);
+        WorkGrant d2 = fm.claimWork("u0", "minecraft:overworld", 1007, 64, 2007, null);
+        check(d2.doneChunkKeys.equals(List.of(d1.chunkKey)), "the lease names the done chunk of its task: " + d2.doneChunkKeys);
+        fm.reportChunk("u0", job.jobId, d2.chunkKey, ChunkState.DONE, "", d2.leaseEpoch, "d2", null);
+        check(dig.state == ChunkState.DONE && far.state == ChunkState.DONE, "digs done");
+
+        WorkGrant f1 = fm.claimWork("u0", "minecraft:overworld", 1007, 64, 2007, null);
+        check("fill/999,1999".equals(f1.chunkKey), "the fill runs after the dig: " + f1.chunkKey);
+        check(f1.doneChunkKeys.isEmpty(), "a fill lease names only done fill chunks: " + f1.doneChunkKeys);
+        long epochBefore = dig.leaseEpoch;
+        fm.reportChunk("u0", job.jobId, f1.chunkKey, ChunkState.DONE, "", f1.leaseEpoch, "f1", null);
+        check(dig.state == ChunkState.PENDING && dig.reopenedByFill == 1 && dig.doneCount == 0
+                        && dig.reason.contains("fill/999,1999") && dig.leaseEpoch > epochBefore,
+                "the done dig under the fill opens again: " + dig.state + " " + dig.reason);
+        check(far.state == ChunkState.DONE && far.reopenedByFill == 0, "a dig elsewhere stays done");
+        check(job.status == JobStatus.ACTIVE, "job active again: " + job.status);
+        check(!fm.reportChunk("u0", job.jobId, dig.chunkKey, ChunkState.DONE, "", epochBefore, "late", null).accepted()
+                && dig.state == ChunkState.PENDING, "a late DONE for the old lease does not close it again");
+
+        WorkGrant d3 = fm.claimWork("u0", "minecraft:overworld", 1007, 64, 2007, null);
+        check(dig.chunkKey.equals(d3.chunkKey), "the reopened dig is handed out: " + d3.chunkKey);
+        check(d3.doneChunkKeys.equals(List.of(far.chunkKey)), "its lease names the other done dig: " + d3.doneChunkKeys);
+        fm.reportChunk("u0", job.jobId, d3.chunkKey, ChunkState.DONE, "", d3.leaseEpoch, "d3", null);
+        check(job.status == JobStatus.DONE && dig.doneCount == 1, "job done again: " + job.status + " " + dig.doneCount);
+
+        // "already empty" placed nothing: opens nothing
+        check(FleetManager.isAlreadyEmpty("already empty") && !FleetManager.isAlreadyEmpty(""), "empty pattern");
+        // bounded: a third fill over it opens nothing
+        check(fm.reopenDigsUnder(job, fill) == 1 && dig.reopenedByFill == 2, "second reopen");
+        dig.state = ChunkState.DONE;
+        check(fm.reopenDigsUnder(job, fill) == 0 && dig.state == ChunkState.DONE,
+                "at most REVERIFY_LIMIT reopens: " + dig.reopenedByFill);
+        check(fm.reopenDigsUnder(job, dig) == 0, "a dig chunk opens no digs");
         passed++;
     }
 

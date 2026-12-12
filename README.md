@@ -58,6 +58,12 @@ Needs Manhattan 2.15.0+ on every client (an older client gets a message naming b
   (4 per second per bot, never stored); deaths are shared as hazards; chest contents seen by bots are shared as stock
   with 90 s item reservations.
 - **Owner index:** claims, renewals and releases no longer scan every chunk of every job.
+- **Done chunks for every bot (0.10.0+):** each lease carries `doneChunkKeys`, the DONE chunks of the leased chunk's
+  task (by any bot). Manhattan 2.37.0+ keeps its blocks out of them, so no bot bridges or pillars over another bot's
+  finished trench.
+- **Fill over a finished dig (0.10.0+):** when a water-fill chunk is done (and was not "already empty"), the DONE
+  `clear_area` chunks of the same job over the same columns open again (at most twice each), so the dirt the fill put
+  into a finished trench is dug out again.
 - **Compressed & chunked packets (0.2.1+):** large Fleet job payloads are automatically gzip-compressed and chunked under Minecraft's 32 KB C2S packet limit.
 
 ## Westside companion (optional)
