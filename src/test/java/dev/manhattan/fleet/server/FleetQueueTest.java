@@ -149,7 +149,8 @@ final class FleetQueueTest {
         assertTrue(!pinned.idle && b.jobId.equals(pinned.jobId),
                 "after death and reconnect the pinned bot still works on B (far away, B 'full' does not matter)");
 
-        // A pinned bot does not wander off when its job has nothing free right now.
+        // While its job has nothing free (B2 Los2, 2026-12-12: chunks cooling down after a failed try), a pinned bot
+        // helps the queue, keeps its pin, and goes back to its job once that has work again.
         finish(fm, "u1", pinned);
         for (ChunkEntry ce : b.chunks.values()) {
             if (ce.state == ChunkState.PENDING) {
@@ -158,12 +159,19 @@ final class FleetQueueTest {
                 ce.nextRetryAtMs = clock.get() + 60_000L;
             }
         }
+        WorkGrant meanwhile = claim(fm, "u1");
+        assertTrue(!meanwhile.idle && a.jobId.equals(meanwhile.jobId), "a pinned bot with nothing to do on B takes A");
+        assertTrue(b.jobId.equals(fm.bot("u1").pinnedJobId), "and stays pinned to B");
+        clock.addAndGet(61_000L);
+        finish(fm, "u1", meanwhile);
+        assertTrue(b.jobId.equals(claim(fm, "u1").jobId), "once B has work again the bot goes back to it");
+
+        // A paused pinned job still keeps its bot waiting.
+        fm.pauseJob(b.jobId);
         WorkGrant waiting = claim(fm, "u1");
-        assertTrue(waiting.idle, "a pinned bot waits for its job instead of taking A");
-        assertTrue(fm.bot("u1").idleReason.contains("pinned to " + b.jobId), "and says why");
+        assertTrue(waiting.idle || b.jobId.equals(waiting.jobId), "a paused pinned job keeps its bot (it may finish its chunk)");
 
         assertTrue(fm.unpinWorker("u1"), "unpin");
-        assertTrue(a.jobId.equals(claim(fm, "u1").jobId), "unpinned it takes from the queue again");
     }
 
     private static void testPinEndsWithTheJob() {

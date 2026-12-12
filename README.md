@@ -26,7 +26,8 @@ A lean, coordination-only server-side Fabric companion mod for [Manhattan](https
   works on them. Bots no longer stick to the last job they worked on, and `maxDistance` defaults to 0 (any
   distance; before it was a silent 500 blocks).
 - **Pinned bots (0.3.0+):** assigning or adding a bot to a job pins it there until the job ends or it is unpinned.
-  The pin ignores queue order, range, tags and `maxBots`, and survives deaths, reconnects and server restarts. Each
+  The pin ignores queue order, range, tags and `maxBots`, and survives deaths, reconnects and server restarts. Since 0.10.2 a
+  pinned bot whose job has nothing to hand out right now helps the queue until it has. Each
   bot reports what it is doing, and the server says why an idle bot is idle.
 - **Clear errors remotely:** the Editor sends `worker_control` `clear_errors`; the server relays it to the bot,
   which drops its safety halt, last error and cooldown. A Hold stays. The welcome says `clearErrors: true`.

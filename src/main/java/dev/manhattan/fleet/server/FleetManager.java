@@ -486,7 +486,7 @@ public final class FleetManager {
             restoreRosterChunk(bot, job, ce);
             return null;
         }
-        if (ce != null && canReadopt(bot, job, ce, leaseEpoch)) {
+        if (ce != null && canReadopt(bot, job, ce, leaseEpoch, now)) {
             // Back from a death (chunk held in grace) or from a lapsed lease nobody else took: the bot is
             // still on this chunk, so it keeps it with the same epoch and its reports stay valid.
             setOwner(job, ce, bot);
@@ -522,12 +522,13 @@ public final class FleetManager {
     }
 
     /** Whether a heartbeat naming {@code ce} at {@code leaseEpoch} may take the chunk back for {@code bot}. */
-    private boolean canReadopt(BotRecord bot, FleetJob job, ChunkEntry ce, long leaseEpoch) {
+    private boolean canReadopt(BotRecord bot, FleetJob job, ChunkEntry ce, long leaseEpoch, long now) {
         if (leaseEpoch <= 0 || leaseEpoch != ce.leaseEpoch) return false;
         // a paused job keeps the chunks its bots are on (they finish them), so a paused one is taken back too
         if ((job.status != JobStatus.ACTIVE && job.status != JobStatus.PAUSED) || bot.held) return false;
-        if (bot.pinnedJobId != null && !bot.pinnedJobId.equals(job.jobId)) return false;
+        // its own chunk held through a reconnect stays its own, pin or not (a pinned bot may be helping the queue)
         if (ce.state == ChunkState.DISCONNECTED_GRACE) return bot.uuid.equals(ce.ownerUuid);
+        if (bot.pinnedJobId != null && !bot.pinnedJobId.equals(job.jobId) && pinHolds(bot, now)) return false;
         if (ce.state != ChunkState.PENDING || ce.ownerUuid != null) return false;
         return ownedBy(bot.uuid).isEmpty(); // a lapsed lease: only while the bot holds nothing else
     }
@@ -1117,9 +1118,12 @@ public final class FleetManager {
                 } else {
                     ChunkEntry chosen = pickChunkForBot(bot, pinned, now, true);
                     if (chosen != null) return grantChunk(bot, pinned, chosen, knownProjectHash, now, false, true);
-                    why = "pinned to " + pinned.jobId + ": " + noFreeChunkReason(pinned, now);
+                    // Nothing to hand out right now (its chunks wait for a retry, or are all in work): the bot helps
+                    // the queue meanwhile and comes back after that chunk (B2 Los2, 2026-12-12: two bots pinned to
+                    // job_208 stood idle while its five chunks cooled down).
+                    why = null;
                 }
-                return idle(bot, why);
+                if (why != null) return idle(bot, why);
             }
         }
 
@@ -1935,9 +1939,16 @@ public final class FleetManager {
                             + shortDim(bot.dimension);
                 }
                 if (pickChunkForBot(bot, pinned, nowMs, true) != null) return "";
-                return "pinned to " + pinned.jobId + ": " + noFreeChunkReason(pinned, nowMs);
+                String queue = queueIdleReason(bot, nowMs);
+                return queue.isEmpty() ? "" : "pinned to " + pinned.jobId + ": " + noFreeChunkReason(pinned, nowMs)
+                        + "; meanwhile the queue: " + queue;
             }
         }
+        return queueIdleReason(bot, nowMs);
+    }
+
+    /** Why the queue (not a pin) has nothing for this bot; "" when it has. */
+    private String queueIdleReason(BotRecord bot, long nowMs) {
         List<String> skipped = new ArrayList<>();
         for (FleetJob job : orderedJobs()) {
             if (job.status != JobStatus.ACTIVE) continue;
@@ -1993,7 +2004,7 @@ public final class FleetManager {
             if (!job.dimension.equals(b.dimension)) continue;
             workers++;
             if (b.held) { held++; continue; }
-            if (b.pinnedJobId != null && !b.pinnedJobId.equals(job.jobId)) { pinnedElsewhere++; continue; }
+            if (b.pinnedJobId != null && !b.pinnedJobId.equals(job.jobId) && pinHolds(b, nowMs)) { pinnedElsewhere++; continue; }
             if (!isBotAllowedOnJob(b, job)) { notAllowed++; continue; }
             if (b.activeChunkKey != null) {
                 FleetJob on = b.activeJobId != null ? jobs.get(b.activeJobId) : null;
@@ -2026,6 +2037,19 @@ public final class FleetManager {
     // ------------------------------------------------------------------ Internals
 
     /** Whether the job's assignment lets this bot work on it at all (ignores maxBots). */
+    /**
+     * Whether a bot's pin keeps it on its job right now. A pinned job that is running but has nothing to hand out (its
+     * chunks wait for a retry, or are all in work) lets the bot help the queue until it has work again. A paused job,
+     * one in another dimension or one whose project is missing keeps its bot waiting, as before.
+     */
+    private boolean pinHolds(BotRecord bot, long nowMs) {
+        if (bot.pinnedJobId == null) return false;
+        FleetJob pinned = jobs.get(bot.pinnedJobId);
+        if (pinned == null || pinned.status.ended()) return false;
+        if (pinned.status != JobStatus.ACTIVE || pinned.projectJson == null || !pinned.dimension.equals(bot.dimension)) return true;
+        return pickChunkForBot(bot, pinned, nowMs, true) != null;
+    }
+
     private boolean isBotAllowedOnJob(BotRecord bot, FleetJob job) {
         AssignmentPolicy p = job.assignment;
         p.ensureInitialized();
