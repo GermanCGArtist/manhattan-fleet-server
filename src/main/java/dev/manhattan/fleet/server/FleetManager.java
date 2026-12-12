@@ -1976,7 +1976,17 @@ public final class FleetManager {
             FleetJob before = unfinishedBefore(job);
             if (before != null) return "waits until " + before.jobId + " (and every job above) is finished";
         }
-        int workers = 0, busy = 0, held = 0, pinnedElsewhere = 0, notAllowed = 0;
+        // Nothing to hand out right now (its last chunks wait out a retry, or are all in work): that is the reason,
+        // whatever the bots do (B2 Los2, 2026-12-12: four jobs said "2 busy on jobs above" while their last chunks
+        // were cooling down and the two bots worked on a job below them).
+        boolean anyFree = false;
+        for (ChunkEntry ce : job.chunks.values()) {
+            if (isFreeNow(ce, nowMs)) { anyFree = true; break; }
+        }
+        if (!anyFree) return noFreeChunkReason(job, nowMs);
+        List<FleetJob> order = orderedJobs();
+        int myPos = order.indexOf(job);
+        int workers = 0, busy = 0, busyBelow = 0, held = 0, pinnedElsewhere = 0, notAllowed = 0;
         String freeBotReason = null;
         for (BotRecord b : bots.values()) {
             if (!b.online || (b.mode != ClientMode.WORKER && b.mode != ClientMode.BOTH)) continue;
@@ -1985,7 +1995,13 @@ public final class FleetManager {
             if (b.held) { held++; continue; }
             if (b.pinnedJobId != null && !b.pinnedJobId.equals(job.jobId)) { pinnedElsewhere++; continue; }
             if (!isBotAllowedOnJob(b, job)) { notAllowed++; continue; }
-            if (b.activeChunkKey != null) { busy++; continue; }
+            if (b.activeChunkKey != null) {
+                FleetJob on = b.activeJobId != null ? jobs.get(b.activeJobId) : null;
+                // a bot on a job below finishes its chunk there and then comes up to this one
+                if (on != null && order.indexOf(on) > myPos) busyBelow++;
+                else busy++;
+                continue;
+            }
             if (freeBotReason == null && b.idleReason != null) {
                 int at = b.idleReason.indexOf(job.jobId + ": ");
                 if (at >= 0) {
@@ -1999,6 +2015,7 @@ public final class FleetManager {
         if (freeBotReason != null) return freeBotReason;
         List<String> parts = new ArrayList<>();
         if (busy > 0) parts.add(busy + " busy on jobs above");
+        if (busyBelow > 0) parts.add(busyBelow + " finishing a chunk on a job below, then coming here");
         if (pinnedElsewhere > 0) parts.add(pinnedElsewhere + " pinned to other jobs");
         if (held > 0) parts.add(held + " held");
         if (notAllowed > 0) parts.add(notAllowed + " not allowed (" + notAllowedReason(job) + ")");

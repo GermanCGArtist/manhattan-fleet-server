@@ -28,6 +28,7 @@ final class FleetQueueTest {
         testPinPersists(); n++;
         testDeathKeepsTheChunkForItsBot(); n++;
         testLapsedLeaseReadoptedByHeartbeat(); n++;
+        testWaitingReasonNamesCoolingChunksAndBotsBelow(); n++;
         System.out.println("FleetQueueTest: " + n + " tests passed.");
         return n;
     }
@@ -292,6 +293,33 @@ final class FleetQueueTest {
                 g.leaseEpoch + 1);
         assertTrue(ce.leaseEpoch == g.leaseEpoch, "a wrong epoch changes nothing");
         finish(fm, "u1", g);
+    }
+
+    /**
+     * B2 Los2, 2026-12-12: four jobs said "2 busy on jobs above" while their last chunks were cooling down after a
+     * failed try and the two bots worked on a job below them.
+     */
+    private static void testWaitingReasonNamesCoolingChunksAndBotsBelow() {
+        AtomicLong clock = new AtomicLong(109_000_000L);
+        FleetManager fm = fleet(clock, 1);
+        FleetJob a = fm.submitJob("a", "A", "{}", OW, pool(2), row("a", 2, 0), List.of(), "Ed");
+        clock.addAndGet(10);
+        FleetJob b = fm.submitJob("b", "B", "{}", OW, pool(2), row("b", 3, 2000), List.of(), "Ed");
+        for (ChunkEntry ce : a.chunks.values()) {
+            ce.state = ChunkState.DEFERRED;
+            ce.tries = 1;
+            ce.nextRetryAtMs = clock.get() + 60_000L;
+        }
+        WorkGrant g = claim(fm, "u1");
+        assertTrue(b.jobId.equals(g.jobId), "with A cooling down the bot works on B");
+        String reason = fm.snapshot().jobs.get(0).waitingReason;
+        assertTrue(reason.contains("waiting to be retried") && !reason.contains("busy on jobs above"),
+                "A says its chunks wait for a retry, not that bots are busy above it: " + reason);
+
+        clock.addAndGet(61_000L);
+        reason = fm.snapshot().jobs.get(0).waitingReason;
+        assertTrue(reason.contains("on a job below") && !reason.contains("busy on jobs above"),
+                "once A has work again, the bot on B is named as below it: " + reason);
     }
 
     private static void assertTrue(boolean cond, String msg) {
